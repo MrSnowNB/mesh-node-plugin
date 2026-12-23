@@ -47,7 +47,7 @@ mints a single-use 30 s ticket (root `HERMES_HOME` for the host-scoped caller):
 ## Install
 
 ```bash
-hermes plugins install Mesh-Node/mesh-node-plugin
+hermes plugins install MrSnowNB/mesh-node-plugin
 # or drop the directory into ~/.hermes/plugins/ (or the profile's plugins/) and:
 hermes plugins enable mesh-node
 ```
@@ -73,5 +73,15 @@ docs/              gateway_connections.py deep dive
 
 Stdlib only for discovery; `websockets` is the single declared dependency (present in every
 Hermes venv).
+
+## Scope (honest claim)
+
+Verified end-to-end on one install: **local multi-profile coordination** — one multiplexed
+gateway seating several profiles in a hosted room, with the room driver running member
+turns. Cross-host coordination (independently administered gateways sharing one room) is the
+next step: peers connect and DM each other today; true cross-gateway *room* membership needs
+the scoped-grant flow (`groups.peer.invite`/`register`) and a room_link capability the peer
+gateway enables. The two modes are not conflated: `mesh_chat` + `mesh_connect` cover the
+multi-host plane; `mesh_room` seats the local roster today.
 
 MIT — Mark Snow Jr (GarageAGI)

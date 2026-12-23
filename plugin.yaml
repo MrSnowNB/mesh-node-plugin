@@ -1,12 +1,12 @@
 manifest_version: 2
 name: mesh-node
 version: 0.1.0
-description: "The Mesh-Node update: nodes that find each other. mesh_scan sweeps local subnets and the tailnet for Hermes gateways (a keyed gateway's own 401 gateway_auth_error proves it is Hermes, no credential needed), mesh_connect registers a discovered gateway as a peer by URL (hermes peer add; the operator stores its key), mesh_chat sends the join handshake into the mesh group chat. Stdlib only; discovery, connect and chat ride the stock api_server platform — no new server surface."
+description: "The Mesh-Node update: nodes that find each other. mesh_scan sweeps local subnets and the tailnet for Hermes gateways — a keyed gateway's 401 gateway_auth_error is a service fingerprint (identification, not authenticated identity), so discovery needs no credential — mesh_connect registers a discovered gateway as a verified peer (hermes peer add contract), mesh_chat sends the join handshake into the mesh group chat, and mesh_room seats a roster into a gateway-hosted group chat over the groups.* WS RPC surface. Discovery and connect are stdlib-only and ride the stock api_server platform; the room layer uses websockets (present in every Hermes venv). Tested against Hermes v1.0.8 (2026.9.24)."
 author: Mark Snow Jr (GarageAGI)
 license: MIT
-homepage: https://github.com/Mesh-Node/mesh-node-plugin
+homepage: https://github.com/MrSnowNB/mesh-node-plugin
 kind: standalone
-requires_hermes: ">=1.0.0"
+requires_hermes: ">=1.0.0"  # tested against v1.0.8 (2026.9.24); earlier versions untested
 provides_tools:
   - mesh_scan
   - mesh_connect
@@ -23,7 +23,7 @@ config_schema:
   subnets:
     type: array
     default: []
-    description: "CIDRs or /24 prefixes mesh_scan sweeps by default (e.g. ['192.168.1.0/24']). Empty = this machine's own /24s."
+    description: "CIDRs or /24 prefixes mesh_scan sweeps by default (e.g. ['192.168.1.0/24']). Empty = this machine's own /24s only; anything wider is swept only when the caller names it explicitly."
   ports:
     type: array
     default: [8642]
