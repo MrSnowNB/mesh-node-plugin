@@ -54,6 +54,16 @@ def answers(spec: dict) -> bool:
         return False
 
 
+def _banner(spec: dict) -> str:
+    """The SSH server's first line, or '' when it cannot be read."""
+    try:
+        with socket.create_connection(_host_port(spec["address"]), timeout=3) as conn:
+            conn.settimeout(3)
+            return conn.recv(64).decode("ascii", "replace").strip()
+    except OSError:
+        return ""
+
+
 def _socket(state: Path, name: str) -> str:
     return str(state / f"{name}.sock")
 
@@ -99,6 +109,12 @@ def dial_argv(state: Path, name: str, link: dict, spec: dict) -> list[str]:
 
 def up(state: Path, name: str, link: dict, spec: dict) -> str:
     """Connect. A chat port still held by our own dead link is released first."""
+    if _banner(spec).startswith("SSH-2.0-Tailscale"):
+        # Tailscale SSH authorizes by tailnet identity and ignores authorized_keys, so this key's
+        # port limits and forced command would not apply.
+        host, port = _host_port(spec["address"])
+        return (f"{host}:{port} is Tailscale SSH, which ignores this key's limits; run OpenSSH on "
+                f"another port there and give the channel as {host}:<port>")
     why = ""
     for attempt in range(3):
         code, why = _run(state, name, dial_argv(state, name, link, spec))

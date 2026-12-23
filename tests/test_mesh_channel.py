@@ -54,6 +54,7 @@ class ChannelTest(unittest.TestCase):
         self.addCleanup(env.stop)
         self.dir = Path(tmp.name) / "mesh"
         self.dir.mkdir()
+        self.banners = {}
         self.write()
 
     def write(self, **changes):
@@ -63,9 +64,10 @@ class ChannelTest(unittest.TestCase):
 
     def ssh(self, **kw):
         fake = FakeSSH(**kw)
-        patch = mock.patch.object(lo, "_run", fake)
-        patch.start()
-        self.addCleanup(patch.stop)
+        for patch in (mock.patch.object(lo, "_run", fake),
+                      mock.patch.object(lo, "_banner", lambda spec: self.banners.get(spec["address"], ""))):
+            patch.start()
+            self.addCleanup(patch.stop)
         return fake
 
     def argv(self, channel):
@@ -254,6 +256,22 @@ class ChannelTest(unittest.TestCase):
 
     def test_key_for_an_unknown_link_is_refused(self):
         self.assertIn("unknown link", mc.mesh_command("key nope"))
+
+    def test_tailscale_ssh_port_is_refused_and_never_dialed(self):
+        ssh = self.ssh()
+        mc.mesh_command("up")
+        self.banners["100.64.0.10"] = "SSH-2.0-Tailscale"
+        out = mc.mesh_command("channel tailnet")
+        self.assertIn("100.64.0.10:22 is Tailscale SSH, which ignores this key's limits", out)
+        self.assertIn("back on lan", out)
+        self.assertEqual([d[-1] for d in ssh.dials], ["me@192.0.2.10", "me@192.0.2.10"])
+
+    def test_openssh_on_another_port_is_dialed(self):
+        ssh = self.ssh()
+        self.write(channels={"lan": "192.0.2.10", "tailnet": "100.64.0.10:2222"})
+        self.banners.update({"100.64.0.10": "SSH-2.0-Tailscale", "100.64.0.10:2222": "SSH-2.0-OpenSSH_10.6"})
+        self.assertIn("on tailnet", mc.mesh_command("channel tailnet"))
+        self.assertEqual(ssh.dials[-1][ssh.dials[-1].index("-p") + 1], "2222")
 
 
 if __name__ == "__main__":

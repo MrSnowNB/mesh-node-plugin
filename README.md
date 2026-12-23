@@ -61,6 +61,10 @@ A failed dial names its cause: the key is not accepted yet, nothing answers on t
 network, a firewall, or a tailnet access rule; a tagged tailnet node can ping a machine and still be
 denied TCP to it), no SSH server, or a host key that is missing or changed.
 
+A channel that reaches Tailscale SSH is refused before dialing: Tailscale SSH ignores
+`authorized_keys`, so the key's limits would not apply. Run OpenSSH on another port on the tailnet
+address and give the channel as `100.x.y.z:2222`.
+
 ## Link types: the technology is replaceable too
 
 A channel is an address plus the link type that carries it. A plain address means `openssh`, the only
