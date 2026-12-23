@@ -17,6 +17,13 @@ Contract facts learned live (2026-12-22, this install):
   hide this split — the module looked host-scoped no matter who imported it.
 - ``groups.send`` needs ``event_id`` (a client string; the server normalizes it to
   ``user:<sha>``) and ``payload {thread_id, text}``; ``thread_id: "main"`` works.
+- Tombstone reads (verified live 2026-12-22): ``groups.log`` on a disbanded room needs
+  ``include_disbanded`` — without it a bare ``invalid_params``; ``groups.state`` silently
+  answers ``{}`` without it. Both then read fine from either scope. The gateway's
+  per-method field whitelist (``session_group_controls``) is list
+  ``{limit, offset, include_disbanded}``, state ``{room_id, include_disbanded}``, log
+  ``{room_id, since_seq, limit, include_disbanded}`` — an off-whitelist key is
+  ``invalid_params`` too.
 - Tickets are single-use and expire in 30 s: mint one per connection.
 - Profile-created rooms live in the creator's partition. Host-scoped list, state, log, and
   disband cannot see them. Disband from the creating scope.
@@ -140,16 +147,26 @@ def send(room_id: str, text: str, thread_id: str = "main", *, host: bool = False
         "payload": {"thread_id": thread_id, "text": text}}, host=host))
 
 
-def list_rooms(include_disbanded: bool = False, *, host: bool = False) -> dict:
-    return _unwrap(rooms_call("groups.list", {"include_disbanded": include_disbanded}, host=host))
+def list_rooms(include_disbanded: bool = False, limit: Optional[int] = None, offset: int = 0,
+               *, host: bool = False) -> dict:
+    params: dict = {"include_disbanded": include_disbanded, "offset": int(offset)}
+    if limit is not None:
+        params["limit"] = int(limit)
+    return _unwrap(rooms_call("groups.list", params, host=host))
 
 
-def log(room_id: str, limit: int = 20, *, host: bool = False) -> dict:
-    return _unwrap(rooms_call("groups.log", {"room_id": room_id, "limit": limit}, host=host))
+def log(room_id: str, limit: int = 20, since_seq: int = 0, include_disbanded: bool = False,
+        *, host: bool = False) -> dict:
+    """Read a room log. ``include_disbanded`` is required to read a tombstoned room."""
+    return _unwrap(rooms_call("groups.log", {
+        "room_id": room_id, "limit": int(limit), "since_seq": int(since_seq),
+        "include_disbanded": include_disbanded}, host=host))
 
 
-def state(room_id: str, *, host: bool = False) -> dict:
-    return _unwrap(rooms_call("groups.state", {"room_id": room_id}, host=host))
+def state(room_id: str, *, include_disbanded: bool = False, host: bool = False) -> dict:
+    """Room + authority state. A disbanded room answers ``{}`` without the flag."""
+    return _unwrap(rooms_call("groups.state", {
+        "room_id": room_id, "include_disbanded": include_disbanded}, host=host))
 
 
 def disband(room_id: str, *, host: bool = False) -> dict:
@@ -175,7 +192,14 @@ ROOM_SCHEMA = {
                         "description": "member profiles (create); e.g. ['default', 'drake', 'ink']"},
             "text": {"type": "string", "description": "message text (send)"},
             "thread_id": {"type": "string", "description": "thread (send, default 'main')"},
-            "limit": {"type": "integer", "description": "log limit (log, default 20)"},
+            "limit": {"type": "integer", "description": "log/list limit (default 20)"},
+            "since_seq": {"type": "integer",
+                          "description": "log delta: events after this seq (log, default 0)"},
+            "offset": {"type": "integer", "description": "list pagination offset (list, default 0)"},
+            "include_disbanded": {"type": "boolean",
+                                  "description": "include disbanded rooms (list), or read a "
+                                                 "tombstoned room's log/state — required there "
+                                                 "(default false)"},
             "scope": {"type": "string", "enum": ["caller", "host"],
                       "description": "caller preserves HERMES_HOME (default); host forces the install root"},
         },
@@ -198,11 +222,15 @@ def room_handler(args, **kwargs):
         elif action == "send":
             out = send(room_id, args.get("text") or "", args.get("thread_id") or "main", host=host)
         elif action == "list":
-            out = list_rooms(host=host)
+            limit = args.get("limit")
+            out = list_rooms(bool(args.get("include_disbanded")),
+                             int(limit) if limit is not None else None,
+                             int(args.get("offset") or 0), host=host)
         elif action == "log":
-            out = log(room_id, int(args.get("limit") or 20), host=host)
+            out = log(room_id, int(args.get("limit") or 20), int(args.get("since_seq") or 0),
+                      bool(args.get("include_disbanded")), host=host)
         elif action == "state":
-            out = state(room_id, host=host)
+            out = state(room_id, include_disbanded=bool(args.get("include_disbanded")), host=host)
         elif action == "disband":
             out = disband(room_id, host=host)
         else:
