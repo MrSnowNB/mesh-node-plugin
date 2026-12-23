@@ -33,7 +33,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Optional
 
-MESH_VERSION = "0.1.1"  # single source; VersionTests guards it against plugin.yaml
+MESH_VERSION = "0.2.0"  # single source; VersionTests guards it against plugin.yaml
 DEFAULT_PORTS = (8642,)
 MAX_SUBNET_HOSTS = 4096
 DEFAULT_TIMEOUT_S = 1.2

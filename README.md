@@ -18,6 +18,28 @@ needed for a first join; the scan is the beacon.
 | `mesh_chat` | Join handshake: `hermes peer dm` each peer the join template |
 | `mesh_room` | Hosted group chat over the gateway's `groups.*` WS RPC: create / send / list / log / read / state / disband. `read` reduces a log to the discussion and follows the cursor to the end of it |
 
+## Channels: change what carries the chat
+
+A bot's room address stays `http://127.0.0.1:<port>` on the room home. `/mesh channel` changes only
+the SSH connection behind it, so the seat, invite and gateway are left alone. OpenSSH is the only
+requirement; Tailscale is one optional channel.
+
+```
+/mesh                          show links and channels
+/mesh channel <name> [link]    move the chat to another channel
+/mesh up | down [link]         reconnect or disconnect
+```
+
+Links live in `~/.hermes/mesh/channels.json` (format: top of `mesh_channel.py`). Pin the far
+machine's host key in `~/.hermes/mesh/known_hosts` under the link's name; every channel must present
+that key. A failed switch goes back to the previous channel. On the far machine, limit the key:
+
+```
+restrict,port-forwarding,permitlisten="127.0.0.1:18661",permitopen="127.0.0.1:9",command="/bin/false" ssh-ed25519 ...
+```
+
+Not yet: seating bots by command, and reconnecting by itself after a drop or reboot (`/mesh up`).
+
 ## The workflow
 
 1. **Scan** — `mesh_scan` with the planes in play (local /24s; named tailnet /24s — a /10

@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from . import mesh
+from . import mesh_channel
 from . import mesh_rooms
 
 logger = logging.getLogger(__name__)
@@ -33,6 +34,10 @@ def register(ctx: Any) -> None:
         ctx.register_tool(name="mesh_room", toolset="mesh", schema=mesh_rooms.ROOM_SCHEMA,
                           handler=mesh_rooms.room_handler,
                           description="Hosted group chat: create, send, list, log, read, state, disband")
+    if hasattr(ctx, "register_command"):
+        ctx.register_command("mesh", mesh_channel.mesh_command,
+                             description="Show mesh links, or move the group chat to another channel",
+                             args_hint="[channel <name> | up | down] [link]")
     if hasattr(ctx, "register_skill") and hasattr(ctx, "plugin_id"):
         try:
             ctx.register_skill("setup", _SETUP_SKILL, _SETUP_SKILL_DESCRIPTION)
@@ -40,4 +45,4 @@ def register(ctx: Any) -> None:
             logger.warning("mesh-node setup skill not registered: %s", exc)
 
 
-__all__ = ["mesh", "mesh_rooms", "register"]
+__all__ = ["mesh", "mesh_channel", "mesh_rooms", "register"]
