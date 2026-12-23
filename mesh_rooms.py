@@ -30,7 +30,8 @@ Contract facts learned live (2026-12-22, this install):
   driver bookkeeping ``turn.settled`` / ``turn.tools`` / ``turn.cancelled`` /
   ``room.activity`` / ``room.stop_requested`` / ``room.disbanded`` — on a 34-event room
   only 12 were messages. The ``read`` action reduces a log to the discussion lines and
-  reports the noise it dropped.
+  reports the noise it dropped, and follows the cursor page by page (cap 20) to the end
+  of the log — one call returns the whole discussion, not a window.
 - Tickets are single-use and expire in 30 s: mint one per connection.
 - Profile-created rooms live in the creator's partition. Host-scoped list, state, log, and
   disband cannot see them. Disband from the creating scope.
@@ -221,20 +222,59 @@ def discussion(events: list, *, include_system: bool = False) -> dict:
             "noise_dropped": len(events or []) - len(lines), "system": dropped}
 
 
-def read(room_id: str, limit: int = 50, since_seq: int = 0, include_disbanded: bool = False,
-         *, include_system: bool = False, host: bool = False) -> dict:
-    """Discussion view of a room log: message text only, noise counted.
+MAX_READ_PAGES = 20
 
-    Same parameters as :func:`log` (the gateway whitelist is unchanged — filtering
-    happens client-side), plus ``include_system``.
+
+def read(room_id: str, limit: int = 50, since_seq: int = 0, include_disbanded: bool = False,
+         *, include_system: bool = False, host: bool = False,
+         max_pages: int = MAX_READ_PAGES) -> dict:
+    """Discussion view of a room log, following the cursor to the end.
+
+    Same parameters as :func:`log` (the gateway whitelist is unchanged — filtering and
+    pagination happen client-side), plus ``include_system`` and ``max_pages``.
+
+    One ``groups.log`` call returns one window: ``limit`` events and ``has_more`` when
+    the log ran past it. The mesh-test review kept re-reading at different limits and
+    getting different snapshots (34/12 → 35/13 → 38/14 → 41/15 → 50/18; 55 events by
+    close, past the default window). ``read`` now walks the cursor: every page asks for
+    events after the previous page's cursor, events are deduped by seq, and the walk
+    stops when the log is exhausted, the cursor stops advancing past the request point,
+    or ``max_pages`` is reached. One call returns the whole discussion; on a capped
+    walk ``has_more`` stays true and ``cursor`` says where it stopped.
     """
-    result = log(room_id, limit=limit, since_seq=since_seq,
-                 include_disbanded=include_disbanded, host=host)
-    out = discussion(result.get("events") or [], include_system=include_system)
+    events: list[dict] = []
+    seen: set = set()
+    page_since = int(since_seq or 0)
+    cursor: Optional[int] = None
+    has_more = False
+    latest_seq: Optional[int] = None
+    pages = 0
+    while pages < max(1, int(max_pages)):
+        result = log(room_id, limit=limit, since_seq=page_since,
+                     include_disbanded=include_disbanded, host=host)
+        pages += 1
+        for ev in result.get("events") or []:
+            seq = ev.get("seq")
+            if seq is None or seq not in seen:
+                if seq is not None:
+                    seen.add(seq)
+                events.append(ev)
+        has_more = bool(result.get("has_more"))
+        latest_seq = result.get("latest_seq")
+        page_cursor = result.get("cursor")
+        if isinstance(page_cursor, int):
+            cursor = page_cursor
+        if not has_more:
+            break
+        if not isinstance(page_cursor, int) or page_cursor <= page_since:
+            break  # cursor missing or stuck at the request point — no forward progress
+        page_since = page_cursor
+    out = discussion(events, include_system=include_system)
     out["room_id"] = room_id
-    out["cursor"] = result.get("cursor")
-    out["has_more"] = result.get("has_more")
-    out["latest_seq"] = result.get("latest_seq")
+    out["cursor"] = cursor
+    out["has_more"] = has_more
+    out["latest_seq"] = latest_seq
+    out["pages_fetched"] = pages
     return out
 
 
@@ -245,7 +285,9 @@ ROOM_SCHEMA = {
     "description": "Hosted group chat over the gateway's groups.* RPC: create a room, send a "
                    "message, list/log/read/state/disband. read is the discussion view of a "
                    "log — message text only, driver events (turn.settled, turn.tools, ...) "
-                   "dropped and counted. Default scope preserves HERMES_HOME "
+                   "dropped and counted — and follows the gateway cursor to the end of the "
+                   "log (page cap 20), so one call returns the whole discussion. Default "
+                   "scope preserves HERMES_HOME "
                    "(profile-bound: seats self plus that profile's hosted_rooms.profiles). "
                    "scope=host forces the install root. Disband a profile-created room from "
                    "the scope that created it; the host cannot see it.",
@@ -272,6 +314,9 @@ ROOM_SCHEMA = {
             "include_system": {"type": "boolean",
                                "description": "read: keep dropped driver events as {kind, seq} "
                                               "stubs (default false)"},
+            "max_pages": {"type": "integer",
+                          "description": "read: cap on cursor-following pages (default 20); "
+                                         "has_more stays true when the cap truncated the walk"},
             "scope": {"type": "string", "enum": ["caller", "host"],
                       "description": "caller preserves HERMES_HOME (default); host forces the install root"},
         },
@@ -304,7 +349,8 @@ def room_handler(args, **kwargs):
         elif action == "read":
             out = read(room_id, int(args.get("limit") or 50), int(args.get("since_seq") or 0),
                        bool(args.get("include_disbanded")),
-                       include_system=bool(args.get("include_system")), host=host)
+                       include_system=bool(args.get("include_system")), host=host,
+                       max_pages=int(args.get("max_pages") or MAX_READ_PAGES))
         elif action == "state":
             out = state(room_id, include_disbanded=bool(args.get("include_disbanded")), host=host)
         elif action == "disband":

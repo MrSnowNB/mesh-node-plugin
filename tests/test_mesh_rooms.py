@@ -420,5 +420,161 @@ class ReadHandlerTests(unittest.TestCase):
         self.assertEqual(len(out_system), 4)
 
 
+class PagedRoomsCall:
+    """rooms_call stub serving one payload per call, in order (pagination walk).
+
+    Each call records (method, params, host) and returns the next payload; the last
+    payload repeats if the walk asks for more pages than were scripted.
+    """
+
+    def __init__(self, payloads):
+        self.payloads = list(payloads)
+        self.calls: list[tuple] = []
+
+    def __call__(self, method, params, timeout=20.0, *, host=False):
+        self.calls.append((method, params, host))
+        payload = self.payloads[min(len(self.calls) - 1, len(self.payloads) - 1)]
+        return {"result": payload}
+
+
+def _page(seqs, *, has_more, cursor, latest_seq, kind="message.member",
+          author="radio", text=None, profile="default", display_name="Radio Star"):
+    """One groups.log page payload shaped like the live contract."""
+    events = []
+    for i, seq in enumerate(seqs):
+        ev = _msg(seq, author, text if text is not None else f"page {i} seq {seq}",
+                  kind=kind, profile=profile, display_name=display_name)
+        events.append(ev)
+    return {"authority": {"gateway_id": "install:x", "epoch": 1}, "cursor": cursor,
+            "events": events, "has_more": has_more, "latest_seq": latest_seq}
+
+
+class ReadPaginationTests(unittest.TestCase):
+    def test_single_page_walks_once(self):
+        cap = PagedRoomsCall([_page([1, 2, 3], has_more=False, cursor=3, latest_seq=3)])
+        with mock.patch.object(mesh_rooms, "rooms_call", cap):
+            out = mesh_rooms.read("mesh-test")
+        self.assertEqual(len(cap.calls), 1)
+        self.assertEqual(out["pages_fetched"], 1)
+        self.assertFalse(out["has_more"])
+        self.assertEqual(out["cursor"], 3)
+        self.assertEqual([l["seq"] for l in out["lines"]], [1, 2, 3])
+
+    def test_walks_pages_until_exhausted(self):
+        cap = PagedRoomsCall([
+            _page([1, 2], has_more=True, cursor=2, latest_seq=5),
+            _page([3, 4], has_more=True, cursor=4, latest_seq=5),
+            _page([5], has_more=False, cursor=5, latest_seq=5),
+        ])
+        with mock.patch.object(mesh_rooms, "rooms_call", cap):
+            out = mesh_rooms.read("mesh-test", limit=2)
+        self.assertEqual(len(cap.calls), 3)
+        self.assertEqual(out["pages_fetched"], 3)
+        self.assertFalse(out["has_more"])
+        self.assertEqual([l["seq"] for l in out["lines"]], [1, 2, 3, 4, 5])
+        self.assertEqual(out["events_seen"], 5)
+        # each page asks for events after the previous page's cursor
+        self.assertEqual([c[1]["since_seq"] for c in cap.calls], [0, 2, 4])
+        self.assertEqual([c[1]["limit"] for c in cap.calls], [2, 2, 2])
+
+    def test_page_cap_stops_walk_and_reports_has_more(self):
+        cap = PagedRoomsCall([
+            _page([1, 2], has_more=True, cursor=2, latest_seq=9),
+            _page([3, 4], has_more=True, cursor=4, latest_seq=9),
+            _page([5, 6], has_more=True, cursor=6, latest_seq=9),
+        ])
+        with mock.patch.object(mesh_rooms, "rooms_call", cap):
+            out = mesh_rooms.read("mesh-test", limit=2, max_pages=2)
+        self.assertEqual(len(cap.calls), 2)
+        self.assertEqual(out["pages_fetched"], 2)
+        self.assertTrue(out["has_more"])
+        self.assertEqual(out["cursor"], 4)
+        self.assertEqual([l["seq"] for l in out["lines"]], [1, 2, 3, 4])
+
+    def test_default_page_cap_is_20(self):
+        self.assertEqual(mesh_rooms.MAX_READ_PAGES, 20)
+
+    def test_dedupes_overlapping_seqs(self):
+        cap = PagedRoomsCall([
+            _page([1, 2, 3], has_more=True, cursor=3, latest_seq=4),
+            _page([3, 4], has_more=False, cursor=4, latest_seq=4),  # seq 3 repeats
+        ])
+        with mock.patch.object(mesh_rooms, "rooms_call", cap):
+            out = mesh_rooms.read("mesh-test", limit=3)
+        self.assertEqual([l["seq"] for l in out["lines"]], [1, 2, 3, 4])
+        self.assertEqual(out["events_seen"], 4)  # duplicate dropped, not counted twice
+
+    def test_stuck_cursor_breaks_walk(self):
+        cap = PagedRoomsCall([
+            _page([1, 2], has_more=True, cursor=2, latest_seq=5),
+            _page([3, 4], has_more=True, cursor=2, latest_seq=5),  # cursor did not advance
+        ])
+        with mock.patch.object(mesh_rooms, "rooms_call", cap):
+            out = mesh_rooms.read("mesh-test", limit=2)
+        self.assertEqual(len(cap.calls), 2)
+        self.assertTrue(out["has_more"])
+        self.assertEqual([l["seq"] for l in out["lines"]], [1, 2, 3, 4])
+
+    def test_missing_cursor_breaks_walk(self):
+        cap = PagedRoomsCall([
+            {"events": [_msg(1, "radio", "hi", profile="default")], "has_more": True,
+             "latest_seq": 1},  # no cursor key at all
+        ])
+        with mock.patch.object(mesh_rooms, "rooms_call", cap):
+            out = mesh_rooms.read("mesh-test")
+        self.assertEqual(len(cap.calls), 1)
+        self.assertTrue(out["has_more"])
+        self.assertIsNone(out["cursor"])
+
+    def test_since_seq_honored_as_first_request_point(self):
+        cap = PagedRoomsCall([
+            _page([6, 7], has_more=True, cursor=7, latest_seq=8),
+            _page([8], has_more=False, cursor=8, latest_seq=8),
+        ])
+        with mock.patch.object(mesh_rooms, "rooms_call", cap):
+            out = mesh_rooms.read("mesh-test", since_seq=5, limit=2)
+        self.assertEqual([c[1]["since_seq"] for c in cap.calls], [5, 7])
+        self.assertEqual([l["seq"] for l in out["lines"]], [6, 7, 8])
+
+    def test_tombstone_flag_carried_across_pages(self):
+        cap = PagedRoomsCall([
+            _page([1], has_more=True, cursor=1, latest_seq=2),
+            _page([2], has_more=False, cursor=2, latest_seq=2),
+        ])
+        with mock.patch.object(mesh_rooms, "rooms_call", cap):
+            out = mesh_rooms.read("mesh-live-test", include_disbanded=True, host=True)
+        self.assertTrue(all(c[1]["include_disbanded"] for c in cap.calls))
+        self.assertTrue(all(c[2] for c in cap.calls))
+        self.assertEqual(out["room_id"], "mesh-live-test")
+
+    def test_noise_counted_across_pages(self):
+        page1 = _page([1], has_more=True, cursor=1, latest_seq=3)
+        page1["events"].append(_noise(2, "turn.settled"))
+        page2 = _page([3], has_more=False, cursor=3, latest_seq=3)
+        cap = PagedRoomsCall([page1, page2])
+        with mock.patch.object(mesh_rooms, "rooms_call", cap):
+            out = mesh_rooms.read("mesh-test", limit=2)
+        self.assertEqual(out["events_seen"], 3)
+        self.assertEqual(len(out["lines"]), 2)
+        self.assertEqual(out["noise_dropped"], 1)
+
+
+class ReadHandlerPaginationTests(unittest.TestCase):
+    def test_read_action_passes_max_pages(self):
+        cap = PagedRoomsCall([_page([1], has_more=True, cursor=1, latest_seq=3),
+                              _page([2], has_more=False, cursor=2, latest_seq=3)])
+        with mock.patch.object(mesh_rooms, "rooms_call", cap):
+            out = json.loads(mesh_rooms.room_handler(
+                {"action": "read", "room_id": "mesh-test", "max_pages": 2}))
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["result"]["pages_fetched"], 2)
+        self.assertEqual([c[1].get("max_pages") for c in cap.calls], [None, None])  # client-side
+
+    def test_schema_declares_max_pages(self):
+        props = mesh_rooms.ROOM_SCHEMA["parameters"]["properties"]
+        self.assertIn("max_pages", props)
+        self.assertEqual(props["max_pages"]["type"], "integer")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -16,7 +16,7 @@ needed for a first join; the scan is the beacon.
 | `mesh_scan` | Sweep subnets/tailnet for Hermes gateways (fingerprint via the 401); merge in `hermes peer list` |
 | `mesh_connect` | Fingerprint pre-check → `hermes peer add` with the URL only → reports whether the operator has stored the peer's key |
 | `mesh_chat` | Join handshake: `hermes peer dm` each peer the join template |
-| `mesh_room` | Hosted group chat over the gateway's `groups.*` WS RPC: create / send / list / log / read / state / disband |
+| `mesh_room` | Hosted group chat over the gateway's `groups.*` WS RPC: create / send / list / log / read / state / disband. `read` reduces a log to the discussion and follows the cursor to the end of it |
 
 ## The workflow
 
@@ -40,6 +40,11 @@ mints a single-use 30 s ticket (root `HERMES_HOME` for the host-scoped caller):
   a host-scoped caller seats any served sibling.
 - `groups.send {room_id, event_id, payload: {thread_id, text}}` — event_id **required**;
   `thread_id: "main"`; the driver then runs member turns.
+- `groups.log` answers `{authority, cursor, events, has_more, latest_seq}` — one window
+  per call. `mesh_room action=read` reduces the window to the discussion (message text
+  only; driver events like `turn.settled` dropped and counted) and then **follows the
+  cursor** page by page (cap 20, deduped by seq) until the log is exhausted, so one call
+  returns the whole discussion instead of a snapshot window.
 - Cross-gateway members (`target.kind: peer`) need the scoped-grant flow
   (`groups.peer.invite`/`register`) + a room_link capability; until enabled, other machines
   coordinate over `hermes peer dm`.

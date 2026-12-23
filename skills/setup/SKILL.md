@@ -47,7 +47,10 @@ surface Desktop and the TUI drive:
   The room driver then runs member turns — members really answer.
 - `groups.list` / `groups.log {room_id, limit}` / `groups.state` / `groups.disband`.
 
-The `mesh_room` tool wraps all of it (attach → one WS connection → one call).
+The `mesh_room` tool wraps all of it (attach → one WS connection per `groups.*` call).
+`groups.log` returns one window (`cursor`/`has_more`); `action=read` reduces the window
+to the discussion and follows the cursor page by page (cap 20) to the end of the log, so
+one call returns the whole discussion instead of a snapshot.
 
 **Cross-gateway members** (`target.kind == "peer"`) need the scoped-grant flow
 (`groups.peer.invite`/`groups.peer.register`, protocol v2 — Desktop bootstraps the
