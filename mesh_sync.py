@@ -104,7 +104,7 @@ def _invite(url: str, key: str, body: dict) -> dict:
 
 
 def _rpc(method: str, params: dict) -> dict:
-    return mesh_rooms._unwrap(mesh_rooms.rooms_call(method, params, timeout=60, host=True))
+    return mesh_rooms._unwrap(mesh_rooms.rooms_call(method, params, timeout=60))
 
 
 def _find_room(room_id: str) -> dict | None:
