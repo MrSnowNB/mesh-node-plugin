@@ -31,7 +31,7 @@ address the room home uses. Save its key on the home as `HERMES_PEER_<NAME>_KEY`
 
 A bot's room address stays `http://127.0.0.1:<port>` on the room home. `/mesh channel` changes only
 the SSH connection behind it, so the seat, invite and gateway are left alone. OpenSSH is the only
-requirement; Tailscale is one optional channel.
+link type shipped; Tailscale is one optional channel.
 
 ```
 /mesh                          show links and channels
@@ -51,6 +51,19 @@ If the far machine also hosts bots for this one's room, set `permitopen` to its 
 
 Copy `scripts/mesh-hold.sh` there first (mode 700). It never runs what the client sends: it only marks
 this key's live link and ends a dead one that still holds the port.
+
+## Link types: the technology is replaceable too
+
+A channel is an address plus the link type that carries it. A plain address means `openssh`. Another
+technology is one file, `link_<type>.py`, with three functions: `up`, `down` and `check` (contract at
+the top of `link_openssh.py`). It has to carry the same 127.0.0.1 ports, encrypted, to the right
+machine. Then it is one more channel:
+
+```
+"channels": {"lan": "192.0.2.10", "other": {"type": "sometype", "address": "..."}}
+```
+
+One end dials. The other end uses `"links": {}` and still runs its own room with `/mesh sync`.
 
 ## Staying up
 

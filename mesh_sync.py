@@ -95,7 +95,7 @@ def _invite(url: str, key: str, body: dict) -> dict:
             detail = ""
         raise SyncError(f"invite refused (HTTP {exc.code}) {detail}".strip()) from None
     except (OSError, ValueError) as exc:
-        raise SyncError(f"no answer at {url} ({getattr(exc, 'reason', exc)}); try /mesh up") from None
+        raise SyncError(f"no answer at {url} ({getattr(exc, 'reason', exc)}); is its link up?") from None
     endpoint = (invite.get("catalog") or {}).get("endpoint") or {}
     if endpoint.get("url") != url.rstrip("/"):
         raise SyncError(f"it advertises {endpoint.get('url') or 'no room address'}, not {url}; "

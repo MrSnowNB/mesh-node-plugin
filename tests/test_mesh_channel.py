@@ -1,17 +1,16 @@
 """Channel switching: one change, same address, and never stranded on a dead channel."""
 
-import importlib.util
 import json
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
-_SPEC = importlib.util.spec_from_file_location(
-    "mesh_channel", Path(__file__).resolve().parent.parent / "mesh_channel.py")
-mc = importlib.util.module_from_spec(_SPEC)
-_SPEC.loader.exec_module(mc)
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import link_openssh as lo  # noqa: E402
+import mesh_channel as mc  # noqa: E402
 
 
 class FakeSSH:
@@ -20,7 +19,7 @@ class FakeSSH:
     def __init__(self, dead=(), held=False):
         self.dead, self.dials, self.sent, self.held = set(dead), [], [], held
 
-    def __call__(self, argv):
+    def __call__(self, state, argv):
         sock = argv[argv.index("-S") + 1]
         if "-O" in argv:
             if argv[argv.index("-O") + 1] == "exit" and os.path.exists(sock):
@@ -58,10 +57,14 @@ class ChannelTest(unittest.TestCase):
 
     def ssh(self, **kw):
         fake = FakeSSH(**kw)
-        patch = mock.patch.object(mc, "_run", fake)
+        patch = mock.patch.object(lo, "_run", fake)
         patch.start()
         self.addCleanup(patch.stop)
         return fake
+
+    def argv(self, channel):
+        link = mc.load()["links"]["gpu"]
+        return lo.dial_argv(self.dir, "gpu", link, mc._spec(link, channel))
 
     def saved(self):
         return json.loads((self.dir / "channels.json").read_text())["links"]["gpu"]["channel"]
@@ -80,7 +83,7 @@ class ChannelTest(unittest.TestCase):
         out = mc.mesh_command("channel tailnet")
         self.assertIn("back on lan", out)
         self.assertEqual(self.saved(), "lan")
-        self.assertTrue(mc.is_up("gpu"))
+        self.assertTrue(mc.is_up("gpu", mc.load()["links"]["gpu"]))
 
     def test_both_channels_dead_says_down(self):
         self.ssh(dead={"100.64.0.10", "192.0.2.10"})
@@ -92,7 +95,7 @@ class ChannelTest(unittest.TestCase):
         mc.mesh_command("up")
         self.assertIn("no channel 'radio'", mc.mesh_command("channel radio"))
         self.assertEqual(len(ssh.dials), 1)
-        self.assertTrue(mc.is_up("gpu"))
+        self.assertTrue(mc.is_up("gpu", mc.load()["links"]["gpu"]))
 
     def test_same_channel_twice_is_a_no_op(self):
         ssh = self.ssh()
@@ -101,7 +104,7 @@ class ChannelTest(unittest.TestCase):
         self.assertEqual(len(ssh.dials), 1)
 
     def test_every_channel_must_present_the_same_host_key(self):
-        argv = mc.dial_argv("gpu", mc.load()["links"]["gpu"], "tailnet")
+        argv = self.argv("tailnet")
         self.assertIn("HostKeyAlias=gpu", argv)
         self.assertIn("StrictHostKeyChecking=yes", argv)
         self.assertIn("127.0.0.1:18661:127.0.0.1:8642", argv)
@@ -143,13 +146,13 @@ class ChannelTest(unittest.TestCase):
 
     def test_dead_link_holding_the_port_is_released(self):
         ssh = self.ssh(held=True)
-        with mock.patch.object(mc.time, "sleep"):
+        with mock.patch.object(lo.time, "sleep"):
             self.assertIn("on lan", mc.mesh_command("up"))
         self.assertEqual(ssh.sent, ["release", "claim"])
 
     def test_channel_may_carry_a_port(self):
         self.write(channels={"lan": "192.0.2.10:2222"})
-        argv = mc.dial_argv("gpu", mc.load()["links"]["gpu"], "lan")
+        argv = self.argv("lan")
         self.assertEqual((argv[argv.index("-p") + 1], argv[-1]), ("2222", "me@192.0.2.10"))
 
     def test_option_like_values_are_refused(self):

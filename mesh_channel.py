@@ -2,42 +2,42 @@
 
 A bot's room address never changes: ``http://127.0.0.1:<port>`` on the room home. The home pins
 that address when it seats the bot, so changing it would cost a new invite. This module changes
-only the SSH connection *behind* the address. A channel is a host address for the same machine:
-its LAN IP, its tailnet IP, a WireGuard IP. OpenSSH is the only requirement.
+only the link *behind* the address. A channel is one way to reach the same machine: an address, and
+the link type that carries it. Link types are the ``link_<type>.py`` files; ``openssh`` is the default.
 
 Config, ``<root>/mesh/channels.json``::
 
     {"links": {"gpu-box": {
         "user": "me", "identity": "~/.ssh/id_mesh_channel",
         "channel": "lan",
-        "channels": {"lan": "192.0.2.10", "tailnet": "100.64.0.10"},
+        "channels": {"lan": "192.0.2.10", "tailnet": "100.64.0.10",
+                     "other": {"type": "sometype", "address": "..."}},
         "remote": ["18661:8642"],      # port on the far side -> port here
         "local": []}}}                 # port here -> port on the far side
 
-Host keys live in ``<root>/mesh/known_hosts`` under the link's name, not its address, so every
-channel must reach the same machine or SSH refuses it. A host may carry a port: ``192.0.2.10:2222``.
+Host keys for ``openssh`` live in ``<root>/mesh/known_hosts`` under the link's name, not its address,
+so every channel must reach the same machine or SSH refuses it. An address may carry a port:
+``192.0.2.10:2222``. ``"links": {}`` is right for a machine whose links are dialed from the other end.
 
 ``watch`` (mesh_sync.py) calls ``repair`` every few seconds: a dropped link reconnects on its channel,
 or on the next one listed. It stays where it lands; only ``/mesh channel`` moves it back. The model is
-never involved. ``mesh-hold.sh`` on the far machine lets a new link evict the dead one it replaces.
+never involved.
 """
 
 from __future__ import annotations
 
 import fcntl
+import importlib
 import json
 import os
 import re
-import socket
-import subprocess
 import time
 from contextlib import contextmanager
 from pathlib import Path
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.:_-]{0,252}$")
+TYPE_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 FORWARD_RE = re.compile(r"^(\d{1,5}):(\d{1,5})$")
-SSH_TIMEOUT_S = 25
 
 USAGE = ("/mesh                          show links and channels\n"
          "/mesh channel <name> [link]    move the chat to another channel\n"
@@ -54,19 +54,43 @@ def mesh_dir() -> Path:
     return Path(home.rsplit("/profiles/", 1)[0] if "/profiles/" in home else home) / "mesh"
 
 
+def _spec(link: dict, channel: str) -> dict:
+    value = link["channels"][channel]
+    return value if isinstance(value, dict) else {"type": "openssh", "address": value}
+
+
+def _kind(kind: str):
+    """The module for one link type."""
+    if not TYPE_RE.fullmatch(str(kind)):
+        raise ChannelError(f"bad link type {kind!r}")
+    module = f"link_{kind}"
+    try:
+        found = importlib.import_module(f"{__package__}.{module}" if __package__ else module)
+    except ModuleNotFoundError as exc:
+        if (exc.name or "").rsplit(".", 1)[-1] != module:
+            raise
+        raise ChannelError(f"no link type {kind!r}: {module}.py is missing") from None
+    if not all(callable(getattr(found, action, None)) for action in ("up", "down", "check")):
+        raise ChannelError(f"{module}.py must provide up, down and check")
+    return found
+
+
 def _validate(name: str, link: dict) -> None:
     if not NAME_RE.fullmatch(name):
         raise ChannelError(f"bad link name: {name!r}")
-    if not isinstance(link, dict) or not NAME_RE.fullmatch(str(link.get("user", ""))):
-        raise ChannelError(f"{name}: user is missing or invalid")
-    channels = link.get("channels")
+    channels = link.get("channels") if isinstance(link, dict) else None
     if not isinstance(channels, dict) or not channels:
         raise ChannelError(f"{name}: no channels")
-    for channel, host in channels.items():
-        port = str(host).split(":")[1] if str(host).count(":") == 1 else "22"
-        if not NAME_RE.fullmatch(channel) or not HOST_RE.fullmatch(str(host)) \
-                or not (port.isdigit() and 0 < int(port) < 65536):
+    for channel in channels:
+        if not NAME_RE.fullmatch(channel):
             raise ChannelError(f"{name}: bad channel {channel!r}")
+        spec = _spec(link, channel)
+        validate = getattr(_kind(spec.get("type")), "validate", None)
+        try:
+            if validate:
+                validate(link, spec)
+        except ValueError as exc:
+            raise ChannelError(f"{name}: {channel}: {exc}") from None
     if link.get("channel") not in channels:
         raise ChannelError(f"{name}: channel {link.get('channel')!r} is not one of {', '.join(channels)}")
     forwards = [*link.get("remote", []), *link.get("local", [])]
@@ -87,7 +111,7 @@ def load() -> dict:
     except ValueError as exc:
         raise ChannelError(f"{path} is not valid JSON: {exc}") from None
     links = data.get("links") if isinstance(data, dict) else None
-    if not isinstance(links, dict) or not links:
+    if not isinstance(links, dict) or not (links or data.get("room")):
         raise ChannelError(f"{path} has no links")
     for name, link in links.items():
         _validate(name, link)
@@ -110,86 +134,24 @@ def _lock(name: str = "channels"):
         yield
 
 
-def _socket(name: str) -> str:
-    return str(mesh_dir() / f"{name}.sock")
+def is_up(name: str, link: dict) -> bool:
+    return _kind(_spec(link, link["channel"])["type"]).check(mesh_dir(), name, link)
 
 
-def _run(argv: list[str]) -> tuple[int, str]:
-    # stderr goes to a file: a backgrounded ssh keeps it open, and a pipe would never reach EOF.
-    log = mesh_dir() / "ssh.log"
-    with open(log, "w+") as err:
-        try:
-            code = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                  stderr=err, timeout=SSH_TIMEOUT_S).returncode
-        except subprocess.TimeoutExpired:
-            return 124, "timed out"
-        except FileNotFoundError:
-            return 127, "ssh is not installed"
-        err.seek(0)
-        lines = [line.strip() for line in err.read().splitlines() if line.strip()]
-    return code, lines[-1] if lines else ""
-
-
-def _host_port(host: str) -> tuple[str, int]:
-    if host.count(":") == 1:
-        host, port = host.split(":")
-        return host, int(port)
-    return host, 22
-
-
-def _login_argv(name: str, link: dict, channel: str) -> list[str]:
-    host, port = _host_port(link["channels"][channel])
-    argv = ["-p", str(port)]
-    for option in ("BatchMode=yes", "IdentitiesOnly=yes", "StrictHostKeyChecking=yes",
-                   f"UserKnownHostsFile={mesh_dir() / 'known_hosts'}", f"HostKeyAlias={name}",
-                   "ExitOnForwardFailure=yes", "ConnectTimeout=8",
-                   "ServerAliveInterval=5", "ServerAliveCountMax=3"):
-        argv += ["-o", option]
-    if link.get("identity"):
-        argv += ["-i", os.path.expanduser(link["identity"])]
-    return argv + [f"{link['user']}@{host}"]
-
-
-def dial_argv(name: str, link: dict, channel: str) -> list[str]:
-    *argv, target_host = _login_argv(name, link, channel)
-    argv = ["ssh", "-F", "/dev/null", "-f", "-N", "-T", "-M", "-S", _socket(name), *argv]
-    for flag, key in (("-R", "remote"), ("-L", "local")):
-        for item in link.get(key, []):
-            listen, target = item.split(":")
-            argv += [flag, f"127.0.0.1:{listen}:127.0.0.1:{target}"]
-    return argv + [target_host]
-
-
-def is_up(name: str) -> bool:
-    return os.path.exists(_socket(name)) and _run(["ssh", "-S", _socket(name), "-O", "check", name])[0] == 0
-
-
-def _hang_up(name: str) -> None:
-    if os.path.exists(_socket(name)):
-        _run(["ssh", "-S", _socket(name), "-O", "exit", name])
-        for _ in range(20):
-            if not os.path.exists(_socket(name)):
-                return
-            time.sleep(0.1)
-        os.unlink(_socket(name))  # a dead master leaves its socket behind
+def _hang_up(name: str, link: dict) -> None:
+    for kind in {_spec(link, channel)["type"] for channel in link["channels"]}:
+        _kind(kind).down(mesh_dir(), name, link)
 
 
 def _dial(name: str, link: dict, channel: str) -> str:
-    """Connect; return '' or the reason it failed. A port still held by our dead link is released."""
-    why = ""
-    for attempt in range(3):
-        code, why = _run(dial_argv(name, link, channel))
-        if code == 0:
-            _run(["ssh", "-S", _socket(name), name, "claim"])
-            return ""
-        if "forward" not in why.lower():
-            break
-        _run(["ssh", "-F", "/dev/null", "-T", "-S", "none", *_login_argv(name, link, channel), "release"])
-        time.sleep(1 + attempt)
-    return why or "ssh failed"
+    """Connect; return '' or the reason it failed."""
+    spec = _spec(link, channel)
+    return _kind(spec["type"]).up(mesh_dir(), name, link, spec)
 
 
 def _pick(data: dict, only: str) -> dict:
+    if not data["links"]:
+        raise ChannelError("no links are dialed from here; use /mesh on the machine that dials them")
     if only and only not in data["links"]:
         raise ChannelError(f"unknown link {only!r}; have: {', '.join(data['links'])}")
     return {only: data["links"][only]} if only else data["links"]
@@ -208,11 +170,11 @@ def switch(channel: str, only: str = "") -> list[str]:
             before = link["channel"]
             if link.pop("off", None):
                 save(data)
-            if before == channel and is_up(name):
+            if before == channel and is_up(name, link):
                 lines.append(f"{name}: already on {channel}")
                 continue
             started = time.monotonic()
-            _hang_up(name)
+            _hang_up(name, link)
             why = _dial(name, link, channel)
             if not why:
                 link["channel"] = channel
@@ -240,7 +202,7 @@ def down(only: str = "") -> list[str]:
         for name, link in picked.items():
             link["off"] = True  # so watch leaves it down
             save(data)
-            _hang_up(name)
+            _hang_up(name, link)
     return [f"{name}: disconnected" for name in picked]
 
 
@@ -250,10 +212,10 @@ def repair() -> list[str]:
     with _lock():
         data = load()
         for name, link in data["links"].items():
-            if link.get("off") or is_up(name):
+            if link.get("off") or is_up(name, link):
                 continue
             before, failed = link["channel"], []
-            _hang_up(name)
+            _hang_up(name, link)
             for channel in [before, *(c for c in link["channels"] if c != before)]:
                 why = _dial(name, link, channel)
                 if not why:
@@ -268,20 +230,21 @@ def repair() -> list[str]:
     return lines
 
 
-def _reachable(host: str) -> bool:
-    try:
-        with socket.create_connection(_host_port(host), timeout=1.5):
-            return True
-    except OSError:
-        return False
+def _label(link: dict, channel: str) -> str:
+    spec = _spec(link, channel)
+    answers = getattr(_kind(spec["type"]), "answers", None)
+    return channel if answers is None or answers(spec) else f"{channel} (no answer)"
 
 
 def status() -> str:
+    links = load()["links"]
+    if not links:
+        return "no links are dialed from here"
     rows = [("LINK", "CHANNEL", "STATE", "CAN SWITCH TO")]
-    for name, link in load()["links"].items():
-        others = [f"{channel}{'' if _reachable(host) else ' (no answer)'}"
-                  for channel, host in link["channels"].items() if channel != link["channel"]]
-        rows.append((name, link["channel"], "up" if is_up(name) else "off" if link.get("off") else "DOWN", ", ".join(others) or "-"))
+    for name, link in links.items():
+        others = [_label(link, channel) for channel in link["channels"] if channel != link["channel"]]
+        state = "up" if is_up(name, link) else "off" if link.get("off") else "DOWN"
+        rows.append((name, link["channel"], state, ", ".join(others) or "-"))
     widths = [max(len(row[i]) for row in rows) for i in range(4)]
     return "\n".join("  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip() for row in rows)
 
