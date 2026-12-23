@@ -10,6 +10,9 @@ only to that bot's address, only to ask for an invite, and is never printed.
 
 Rules: start from the room's current members, never remove one, never touch another machine's room,
 stop at six seats. A second run with nothing new changes nothing.
+
+``mesh_sync.py watch`` keeps it that way without a model: links every few seconds, seats every ten
+minutes. Run it as a service (``systemd/mesh-link.service``).
 """
 
 from __future__ import annotations
@@ -137,7 +140,7 @@ def _seat(name: str, invite: dict) -> dict:
 
 
 def sync() -> list[str]:
-    with mesh_channel._lock():
+    with mesh_channel._lock("sync"):  # its own lock: a slow gateway must not delay a reconnect
         config = _room_config(mesh_channel.load())
         room_id, lines = config["id"], []
         me = _rpc("groups.capabilities", {})["authority_gateway_id"]
@@ -148,7 +151,7 @@ def sync() -> list[str]:
             members = list(room["members"]) if room else []
             seated = next((m for m in members if m["member_id"] == name), None)
             routes = ((state or {}).get("driver_status") or {}).get("peer_routes") or []
-            ready = any(r["member_id"] == name and r["status"] == "ready" for r in routes)
+            ready = any(r["member_id"] == name and r["status"] in ("ready", "unavailable") for r in routes)  # unavailable: link, not invite
             mark = f"{room_id}/{name}"
             if seated and ready and expiry.get(mark, 0) > time.time() + RENEW_BEFORE_S:
                 lines.append(f"{name}: already in the room")
@@ -200,6 +203,28 @@ def mesh_command(raw_args: str = "") -> str:
     return USAGE if out == mesh_channel.USAGE else out
 
 
+def watch(tick: float = 5, seats_every: float = 600) -> None:
+    said: dict[str, list[str]] = {}
+
+    def say(topic: str, lines: list[str]) -> None:
+        if lines and lines != said.get(topic):
+            print("\n".join(lines), flush=True)
+        said[topic] = lines
+
+    next_sync = 0.0
+    while True:
+        try:
+            say("links", mesh_channel.repair())
+            if time.monotonic() >= next_sync:
+                lines = sync()
+                next_sync = time.monotonic() + (60 if any(": not " in line for line in lines) else seats_every)
+                say("seats", lines)
+        except Exception as exc:  # keep watching: the gateway may be restarting
+            next_sync = max(next_sync, time.monotonic() + 60)
+            say("error", [f"mesh: {str(exc)[:300]}"])
+        time.sleep(tick)
+
+
 async def slash_command(raw_args: str = "") -> str:
     """``/mesh`` in chat. Off the event loop: sync calls the gateway this command runs inside."""
     return await asyncio.to_thread(mesh_command, raw_args)
@@ -207,4 +232,6 @@ async def slash_command(raw_args: str = "") -> str:
 
 if __name__ == "__main__":
     import sys
+    if sys.argv[1:] == ["watch"]:
+        watch()
     print(mesh_command(" ".join(sys.argv[1:])))

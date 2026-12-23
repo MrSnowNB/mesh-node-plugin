@@ -15,8 +15,11 @@ Config, ``<root>/mesh/channels.json``::
         "local": []}}}                 # port here -> port on the far side
 
 Host keys live in ``<root>/mesh/known_hosts`` under the link's name, not its address, so every
-channel must reach the same machine or SSH refuses it. Nothing here runs in the background except
-the ssh process itself; the model is never involved.
+channel must reach the same machine or SSH refuses it. A host may carry a port: ``192.0.2.10:2222``.
+
+``watch`` (mesh_sync.py) calls ``repair`` every few seconds: a dropped link reconnects on its channel,
+or on the next one listed. It stays where it lands; only ``/mesh channel`` moves it back. The model is
+never involved. ``mesh-hold.sh`` on the far machine lets a new link evict the dead one it replaces.
 """
 
 from __future__ import annotations
@@ -60,7 +63,9 @@ def _validate(name: str, link: dict) -> None:
     if not isinstance(channels, dict) or not channels:
         raise ChannelError(f"{name}: no channels")
     for channel, host in channels.items():
-        if not NAME_RE.fullmatch(channel) or not HOST_RE.fullmatch(str(host)):
+        port = str(host).split(":")[1] if str(host).count(":") == 1 else "22"
+        if not NAME_RE.fullmatch(channel) or not HOST_RE.fullmatch(str(host)) \
+                or not (port.isdigit() and 0 < int(port) < 65536):
             raise ChannelError(f"{name}: bad channel {channel!r}")
     if link.get("channel") not in channels:
         raise ChannelError(f"{name}: channel {link.get('channel')!r} is not one of {', '.join(channels)}")
@@ -98,9 +103,9 @@ def save(data: dict) -> None:
 
 
 @contextmanager
-def _lock():
+def _lock(name: str = "channels"):
     mesh_dir().mkdir(mode=0o700, parents=True, exist_ok=True)
-    with open(mesh_dir() / "channels.lock", "w") as handle:
+    with open(mesh_dir() / f"{name}.lock", "w") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
         yield
 
@@ -125,20 +130,34 @@ def _run(argv: list[str]) -> tuple[int, str]:
     return code, lines[-1] if lines else ""
 
 
-def dial_argv(name: str, link: dict, channel: str) -> list[str]:
-    argv = ["ssh", "-F", "/dev/null", "-f", "-N", "-T", "-M", "-S", _socket(name)]
+def _host_port(host: str) -> tuple[str, int]:
+    if host.count(":") == 1:
+        host, port = host.split(":")
+        return host, int(port)
+    return host, 22
+
+
+def _login_argv(name: str, link: dict, channel: str) -> list[str]:
+    host, port = _host_port(link["channels"][channel])
+    argv = ["-p", str(port)]
     for option in ("BatchMode=yes", "IdentitiesOnly=yes", "StrictHostKeyChecking=yes",
                    f"UserKnownHostsFile={mesh_dir() / 'known_hosts'}", f"HostKeyAlias={name}",
                    "ExitOnForwardFailure=yes", "ConnectTimeout=8",
-                   "ServerAliveInterval=10", "ServerAliveCountMax=3"):
+                   "ServerAliveInterval=5", "ServerAliveCountMax=3"):
         argv += ["-o", option]
     if link.get("identity"):
         argv += ["-i", os.path.expanduser(link["identity"])]
+    return argv + [f"{link['user']}@{host}"]
+
+
+def dial_argv(name: str, link: dict, channel: str) -> list[str]:
+    *argv, target_host = _login_argv(name, link, channel)
+    argv = ["ssh", "-F", "/dev/null", "-f", "-N", "-T", "-M", "-S", _socket(name), *argv]
     for flag, key in (("-R", "remote"), ("-L", "local")):
         for item in link.get(key, []):
             listen, target = item.split(":")
             argv += [flag, f"127.0.0.1:{listen}:127.0.0.1:{target}"]
-    return argv + [f"{link['user']}@{link['channels'][channel]}"]
+    return argv + [target_host]
 
 
 def is_up(name: str) -> bool:
@@ -156,14 +175,16 @@ def _hang_up(name: str) -> None:
 
 
 def _dial(name: str, link: dict, channel: str) -> str:
-    """Connect; return '' or the reason it failed. Retries while the far side frees the port."""
+    """Connect; return '' or the reason it failed. A port still held by our dead link is released."""
     why = ""
     for attempt in range(3):
         code, why = _run(dial_argv(name, link, channel))
         if code == 0:
+            _run(["ssh", "-S", _socket(name), name, "claim"])
             return ""
         if "forward" not in why.lower():
             break
+        _run(["ssh", "-F", "/dev/null", "-T", "-S", "none", *_login_argv(name, link, channel), "release"])
         time.sleep(1 + attempt)
     return why or "ssh failed"
 
@@ -185,6 +206,8 @@ def switch(channel: str, only: str = "") -> list[str]:
             raise ChannelError(f"no channel {channel!r} on: {', '.join(lacking)}")
         for name, link in picked.items():
             before = link["channel"]
+            if link.pop("off", None):
+                save(data)
             if before == channel and is_up(name):
                 lines.append(f"{name}: already on {channel}")
                 continue
@@ -212,15 +235,42 @@ def up(only: str = "") -> list[str]:
 
 def down(only: str = "") -> list[str]:
     with _lock():
-        names = list(_pick(load(), only))
-        for name in names:
+        data = load()
+        picked = _pick(data, only)
+        for name, link in picked.items():
+            link["off"] = True  # so watch leaves it down
+            save(data)
             _hang_up(name)
-    return [f"{name}: disconnected" for name in names]
+    return [f"{name}: disconnected" for name in picked]
+
+
+def repair() -> list[str]:
+    """Reconnect links that dropped: the current channel first, then the others in listed order."""
+    lines = []
+    with _lock():
+        data = load()
+        for name, link in data["links"].items():
+            if link.get("off") or is_up(name):
+                continue
+            before, failed = link["channel"], []
+            _hang_up(name)
+            for channel in [before, *(c for c in link["channels"] if c != before)]:
+                why = _dial(name, link, channel)
+                if not why:
+                    link["channel"] = channel
+                    save(data)
+                    lines.append(f"{name}: reconnected on {channel}"
+                                 + (f" ({'; '.join(failed)})" if failed else ""))
+                    break
+                failed.append(f"{channel}: {why}")
+            else:
+                lines.append(f"{name}: DOWN ({'; '.join(failed)})")
+    return lines
 
 
 def _reachable(host: str) -> bool:
     try:
-        with socket.create_connection((host, 22), timeout=1.5):
+        with socket.create_connection(_host_port(host), timeout=1.5):
             return True
     except OSError:
         return False
@@ -231,7 +281,7 @@ def status() -> str:
     for name, link in load()["links"].items():
         others = [f"{channel}{'' if _reachable(host) else ' (no answer)'}"
                   for channel, host in link["channels"].items() if channel != link["channel"]]
-        rows.append((name, link["channel"], "up" if is_up(name) else "DOWN", ", ".join(others) or "-"))
+        rows.append((name, link["channel"], "up" if is_up(name) else "off" if link.get("off") else "DOWN", ", ".join(others) or "-"))
     widths = [max(len(row[i]) for row in rows) for i in range(4)]
     return "\n".join("  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip() for row in rows)
 

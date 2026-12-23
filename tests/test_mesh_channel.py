@@ -17,8 +17,8 @@ _SPEC.loader.exec_module(mc)
 class FakeSSH:
     """Stands in for ssh: a dial makes the control socket, an exit removes it."""
 
-    def __init__(self, dead=()):
-        self.dead, self.dials = set(dead), []
+    def __init__(self, dead=(), held=False):
+        self.dead, self.dials, self.sent, self.held = set(dead), [], [], held
 
     def __call__(self, argv):
         sock = argv[argv.index("-S") + 1]
@@ -26,10 +26,16 @@ class FakeSSH:
             if argv[argv.index("-O") + 1] == "exit" and os.path.exists(sock):
                 os.unlink(sock)
             return (0 if os.path.exists(sock) else 255), ""
+        if argv[-1] in ("claim", "release"):
+            self.sent.append(argv[-1])
+            self.held = self.held and argv[-1] != "release"
+            return 0, ""
         host = argv[-1].split("@")[1]
         self.dials.append(argv)
         if host in self.dead:
             return 255, "Connection timed out"
+        if self.held:
+            return 255, "Error: remote port forwarding failed for listen port 18661"
         Path(sock).touch()
         return 0, ""
 
@@ -64,7 +70,7 @@ class ChannelTest(unittest.TestCase):
         ssh = self.ssh()
         mc.mesh_command("up")
         self.assertIn("on tailnet", mc.mesh_command("channel tailnet"))
-        self.assertEqual(ssh.dials[0][:-1], ssh.dials[1][:-1])
+        self.assertEqual(ssh.dials[0][:-1], ssh.dials[1][:-1])  # everything but the host
         self.assertEqual([d[-1] for d in ssh.dials], ["me@192.0.2.10", "me@100.64.0.10"])
         self.assertEqual(self.saved(), "tailnet")
 
@@ -99,6 +105,52 @@ class ChannelTest(unittest.TestCase):
         self.assertIn("HostKeyAlias=gpu", argv)
         self.assertIn("StrictHostKeyChecking=yes", argv)
         self.assertIn("127.0.0.1:18661:127.0.0.1:8642", argv)
+
+    def drop(self):
+        os.unlink(self.dir / "gpu.sock")
+
+    def test_repair_leaves_a_live_link_alone(self):
+        ssh = self.ssh()
+        mc.mesh_command("up")
+        self.assertEqual(mc.repair(), [])
+        self.assertEqual(len(ssh.dials), 1)
+
+    def test_repair_prefers_the_same_channel(self):
+        self.ssh()
+        mc.mesh_command("up")
+        self.drop()
+        self.assertEqual(mc.repair(), ["gpu: reconnected on lan"])
+
+    def test_repair_moves_on_when_the_channel_is_dead_and_stays(self):
+        ssh = self.ssh()
+        mc.mesh_command("up")
+        self.drop()
+        ssh.dead = {"192.0.2.10"}
+        self.assertIn("reconnected on tailnet", mc.repair()[0])
+        ssh.dead = set()
+        self.assertEqual(mc.repair(), [])
+        self.assertEqual(self.saved(), "tailnet")
+
+    def test_repair_respects_down_until_up(self):
+        ssh = self.ssh()
+        mc.mesh_command("up")
+        mc.mesh_command("down")
+        self.assertEqual(mc.repair(), [])
+        self.assertEqual(len(ssh.dials), 1)
+        mc.mesh_command("up")
+        self.drop()
+        self.assertEqual(len(mc.repair()), 1)
+
+    def test_dead_link_holding_the_port_is_released(self):
+        ssh = self.ssh(held=True)
+        with mock.patch.object(mc.time, "sleep"):
+            self.assertIn("on lan", mc.mesh_command("up"))
+        self.assertEqual(ssh.sent, ["release", "claim"])
+
+    def test_channel_may_carry_a_port(self):
+        self.write(channels={"lan": "192.0.2.10:2222"})
+        argv = mc.dial_argv("gpu", mc.load()["links"]["gpu"], "lan")
+        self.assertEqual((argv[argv.index("-p") + 1], argv[-1]), ("2222", "me@192.0.2.10"))
 
     def test_option_like_values_are_refused(self):
         for bad in ({"channels": {"lan": "-oProxyCommand=x"}}, {"user": "-l"}, {"remote": ["0.0.0.0:1:2"]}):

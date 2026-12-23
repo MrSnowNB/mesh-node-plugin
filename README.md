@@ -21,8 +21,8 @@ needed for a first join; the scan is the beacon.
 ## Sync: one room per machine
 
 `/mesh sync` makes this machine's room exist and seats the bots listed for it. It keeps everyone
-already in the room, never edits another machine's room, stops at six seats, and renews invites. Run
-it at least daily: an idle seat's invite lapses after 24 hours. Format: top of `mesh_sync.py`.
+already in the room, never edits another machine's room, stops at six seats, and renews invites. An idle
+seat's invite lapses after 24 hours; the service below renews it. Format: top of `mesh_sync.py`.
 
 Each listed bot needs its own `API_SERVER_KEY`, approvals on, and `gateway.room_link_url` set to the
 address the room home uses. Save its key on the home as `HERMES_PEER_<NAME>_KEY` in the root `.env`.
@@ -44,12 +44,20 @@ machine's host key in `~/.hermes/mesh/known_hosts` under the link's name; every 
 that key. A failed switch goes back to the previous channel. On the far machine, limit the key:
 
 ```
-restrict,port-forwarding,permitlisten="127.0.0.1:18661",permitopen="127.0.0.1:9",command="/bin/false" ssh-ed25519 ...
+restrict,port-forwarding,permitlisten="127.0.0.1:18661",permitopen="127.0.0.1:9",command="$HOME/.hermes/mesh/mesh-hold.sh <link>" ssh-ed25519 ...
 ```
 
 If the far machine also hosts bots for this one's room, set `permitopen` to its gateway port instead.
 
-Not yet: reconnecting by itself after a drop or reboot (`/mesh up`).
+Copy `scripts/mesh-hold.sh` there first (mode 700). It never runs what the client sends: it only marks
+this key's live link and ends a dead one that still holds the port.
+
+## Staying up
+
+`systemd/mesh-link.service` runs `mesh_sync.py watch`: it checks links every 5 seconds and seats every
+10 minutes, with no model involved. A dropped link reconnects on its channel, or on the next one
+listed. It stays there until you run `/mesh channel`. `/mesh down` keeps a link off until `/mesh up`.
+A link that dies silently takes about 15 seconds to notice, plus the time to try the dead channel.
 
 ## The workflow
 
