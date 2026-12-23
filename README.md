@@ -18,6 +18,15 @@ needed for a first join; the scan is the beacon.
 | `mesh_chat` | Join handshake: `hermes peer dm` each peer the join template |
 | `mesh_room` | Hosted group chat over the gateway's `groups.*` WS RPC: create / send / list / log / read / state / disband. `read` reduces a log to the discussion and follows the cursor to the end of it |
 
+## Sync: one room per machine
+
+`/mesh sync` makes this machine's room exist and seats the bots listed for it. It keeps everyone
+already in the room, never edits another machine's room, stops at six seats, and renews invites. Run
+it at least daily: an idle seat's invite lapses after 24 hours. Format: top of `mesh_sync.py`.
+
+Each listed bot needs its own `API_SERVER_KEY`, approvals on, and `gateway.room_link_url` set to the
+address the room home uses. Save its key on the home as `HERMES_PEER_<NAME>_KEY` in the root `.env`.
+
 ## Channels: change what carries the chat
 
 A bot's room address stays `http://127.0.0.1:<port>` on the room home. `/mesh channel` changes only
@@ -38,7 +47,9 @@ that key. A failed switch goes back to the previous channel. On the far machine,
 restrict,port-forwarding,permitlisten="127.0.0.1:18661",permitopen="127.0.0.1:9",command="/bin/false" ssh-ed25519 ...
 ```
 
-Not yet: seating bots by command, and reconnecting by itself after a drop or reboot (`/mesh up`).
+If the far machine also hosts bots for this one's room, set `permitopen` to its gateway port instead.
+
+Not yet: reconnecting by itself after a drop or reboot (`/mesh up`).
 
 ## The workflow
 
