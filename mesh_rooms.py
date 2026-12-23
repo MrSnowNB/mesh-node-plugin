@@ -8,13 +8,18 @@ Contract facts learned live (2026-12-22, this install):
 
 - ``groups.create`` needs an explicit ``room_id`` (``^[A-Za-z0-9][A-Za-z0-9._:-]*$``) and a
   roster of 2–6 members ``{member_id, profile, handle, display_name?}``.
-- Seating: a **profile-bound** caller seats its own profile plus the profiles its
-  ``hosted_rooms.profiles`` entries name; a **host-scoped** caller seats any served sibling.
-  ``hermes gateway attach`` run with ``HERMES_HOME`` at the install root yields the host
-  caller; siblings need a ``hosted_rooms.profiles.<name> = <home>`` entry in the root config.
+- Seating: a **profile-bound** caller seats its own profile plus the profiles named in
+  **that caller's** ``hosted_rooms.profiles`` map (its own config, not the root). A
+  **host-scoped** caller seats any served sibling; only the install-root config map backs
+  that caller. A profile with no ``hosted_rooms`` map can seat only itself.
+- Attach: ``_attach()`` preserves ``HERMES_HOME``, so a profile import stays profile-bound.
+  ``_attach(host=True)`` forces the install root. Forcing the root from a sibling used to
+  hide this split — the module looked host-scoped no matter who imported it.
 - ``groups.send`` needs ``event_id`` (a client string; the server normalizes it to
   ``user:<sha>``) and ``payload {thread_id, text}``; ``thread_id: "main"`` works.
 - Tickets are single-use and expire in 30 s: mint one per connection.
+- Profile-created rooms live in the creator's partition. Host-scoped list, state, log, and
+  disband cannot see them. Disband from the creating scope.
 - Cross-gateway members (``target.kind == "peer"``) need the scoped-grant flow
   (``groups.peer.invite``/``register``) and a room_link capability; until a gateway enables
   it, the mesh coordinates other machines over ``hermes peer dm`` and seats its local roster
@@ -41,9 +46,17 @@ def _root_home() -> str:
     return home.rstrip("/").rsplit("/profiles/", 1)[0] if "/profiles/" in home else home
 
 
-def _attach() -> dict:
-    """``hermes gateway attach`` with the root home: the host-scoped caller that seats siblings."""
-    env = dict(os.environ, HERMES_HOME=_root_home())
+def _attach(*, host: bool = False) -> dict:
+    """Attach as the current caller, or force the install root when ``host`` is set.
+
+    Preserving ``HERMES_HOME`` keeps a profile seat profile-bound. Forcing the root is the
+    host-scoped caller: it seats any served sibling, and it is the only scope that can see
+    rooms created from the host. A profile-created room is invisible here — disband it from
+    the profile that created it.
+    """
+    env = dict(os.environ)
+    if host:
+        env["HERMES_HOME"] = _root_home()
     proc = subprocess.run(["hermes", "gateway", "attach", "--json"],
                           capture_output=True, text=True, timeout=60, env=env)
     if proc.returncode != 0:
@@ -70,11 +83,14 @@ def _members(spec: list, caller_profile: str = "drake") -> list[dict]:
     return members
 
 
-def rooms_call(method: str, params: dict, timeout: float = 20.0) -> dict:
-    """One attach + one WS connection + one RPC call."""
+def rooms_call(method: str, params: dict, timeout: float = 20.0, *, host: bool = False) -> dict:
+    """One attach + one WS connection + one RPC call.
+
+    ``host=False`` (default) preserves ``HERMES_HOME``. ``host=True`` forces the install root.
+    """
     import websockets  # declared in plugin.yaml pip_dependencies
 
-    att = _attach()
+    att = _attach(host=host)
 
     async def _run():
         async with websockets.connect(
@@ -108,36 +124,36 @@ def _unwrap(reply: dict) -> dict:
     raise RuntimeError(f"{err.get('message', 'rpc error')}: {json.dumps(err.get('data') or {})[:200]}")
 
 
-def create(room_id: str, name: str, members: list, caller_profile: str = "drake") -> dict:
+def create(room_id: str, name: str, members: list, caller_profile: str = "drake", *, host: bool = False) -> dict:
     if not ROOM_ID_RE.fullmatch(room_id or ""):
         raise ValueError(f"room_id must match {ROOM_ID_RE.pattern}")
     roster = _members(members, caller_profile)
     if not 2 <= len(roster) <= 6:
         raise ValueError("a room seats 2 to 6 members")
-    return _unwrap(rooms_call("groups.create", {"room_id": room_id, "name": name, "members": roster}))
+    return _unwrap(rooms_call("groups.create", {"room_id": room_id, "name": name, "members": roster}, host=host))
 
 
-def send(room_id: str, text: str, thread_id: str = "main") -> dict:
+def send(room_id: str, text: str, thread_id: str = "main", *, host: bool = False) -> dict:
     return _unwrap(rooms_call("groups.send", {
         "room_id": room_id,
         "event_id": f"evt-{uuid.uuid4().hex[:12]}",
-        "payload": {"thread_id": thread_id, "text": text}}))
+        "payload": {"thread_id": thread_id, "text": text}}, host=host))
 
 
-def list_rooms(include_disbanded: bool = False) -> dict:
-    return _unwrap(rooms_call("groups.list", {"include_disbanded": include_disbanded}))
+def list_rooms(include_disbanded: bool = False, *, host: bool = False) -> dict:
+    return _unwrap(rooms_call("groups.list", {"include_disbanded": include_disbanded}, host=host))
 
 
-def log(room_id: str, limit: int = 20) -> dict:
-    return _unwrap(rooms_call("groups.log", {"room_id": room_id, "limit": limit}))
+def log(room_id: str, limit: int = 20, *, host: bool = False) -> dict:
+    return _unwrap(rooms_call("groups.log", {"room_id": room_id, "limit": limit}, host=host))
 
 
-def state(room_id: str) -> dict:
-    return _unwrap(rooms_call("groups.state", {"room_id": room_id}))
+def state(room_id: str, *, host: bool = False) -> dict:
+    return _unwrap(rooms_call("groups.state", {"room_id": room_id}, host=host))
 
 
-def disband(room_id: str) -> dict:
-    return _unwrap(rooms_call("groups.disband", {"room_id": room_id}))
+def disband(room_id: str, *, host: bool = False) -> dict:
+    return _unwrap(rooms_call("groups.disband", {"room_id": room_id}, host=host))
 
 
 # ── tool schema + handler ────────────────────────────────────────────────────
@@ -145,8 +161,10 @@ def disband(room_id: str) -> dict:
 ROOM_SCHEMA = {
     "name": "mesh_room",
     "description": "Hosted group chat over the gateway's groups.* RPC: create a room, send a "
-                   "message, list/log/state/disband. Create needs room_id + 2-6 member profiles "
-                   "served by this gateway (siblings need hosted_rooms.profiles entries).",
+                   "message, list/log/state/disband. Default scope preserves HERMES_HOME "
+                   "(profile-bound: seats self plus that profile's hosted_rooms.profiles). "
+                   "scope=host forces the install root. Disband a profile-created room from "
+                   "the scope that created it; the host cannot see it.",
     "parameters": {
         "type": "object",
         "properties": {
@@ -158,6 +176,8 @@ ROOM_SCHEMA = {
             "text": {"type": "string", "description": "message text (send)"},
             "thread_id": {"type": "string", "description": "thread (send, default 'main')"},
             "limit": {"type": "integer", "description": "log limit (log, default 20)"},
+            "scope": {"type": "string", "enum": ["caller", "host"],
+                      "description": "caller preserves HERMES_HOME (default); host forces the install root"},
         },
         "required": ["action"],
     },
@@ -168,19 +188,23 @@ def room_handler(args, **kwargs):
     try:
         action = args.get("action")
         room_id = args.get("room_id") or ""
+        scope = args.get("scope") or "caller"
+        if scope not in ("caller", "host"):
+            return json.dumps({"ok": False, "error": f"unknown scope '{scope}'"})
+        host = scope == "host"
         if action == "create":
             out = create(room_id, args.get("name") or room_id,
-                         args.get("members") or ["default", "drake"])
+                         args.get("members") or ["default", "drake"], host=host)
         elif action == "send":
-            out = send(room_id, args.get("text") or "", args.get("thread_id") or "main")
+            out = send(room_id, args.get("text") or "", args.get("thread_id") or "main", host=host)
         elif action == "list":
-            out = list_rooms()
+            out = list_rooms(host=host)
         elif action == "log":
-            out = log(room_id, int(args.get("limit") or 20))
+            out = log(room_id, int(args.get("limit") or 20), host=host)
         elif action == "state":
-            out = state(room_id)
+            out = state(room_id, host=host)
         elif action == "disband":
-            out = disband(room_id)
+            out = disband(room_id, host=host)
         else:
             return json.dumps({"ok": False, "error": f"unknown action '{action}'"})
         return json.dumps({"ok": True, "action": action, "room_id": room_id or None, "result": out})

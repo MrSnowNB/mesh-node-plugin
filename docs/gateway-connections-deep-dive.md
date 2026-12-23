@@ -146,22 +146,39 @@ mDNS needed for a first join; the scan is the beacon.
 1. `mesh_scan(subnets, ports)` — sweep LAN /24s and named tailnet /24s (cap 4096 hosts;
    a /10 is 65k, so name the subnets). Hits: `{host, port, hermes, auth}`. Merges in
    `hermes peer list`.
-2. `mesh_connect(name, url)` — unkeyed fingerprint pre-check, then `hermes peer add` with
-   the URL only (bot_peers). The operator stores `HERMES_PEER_<NAME>_KEY` with
-   `hermes peer add --key` in a terminal; the result's `key_set` reports it.
+2. `mesh_connect(name, url)` — **keyless by design**: unkeyed fingerprint pre-check, then
+   `hermes peer add` with the URL only. A peer key would land in the tool call, the chat
+   transcript and the process list, so the operator stores it with
+   `hermes peer add <name> --url <url> --key <key>` in a terminal; the result reports
+   `key_set` and the exact operator command.
 3. `mesh_chat(action=join)` — the join handshake: `hermes peer dm` each peer the join
-   template; peers answer with name + URL; connect them back. Every node knows every node.
+   template; peers answer with name + URL; connect them back. Keys travel between operators,
+   outside chat.
 
-**Trust models:** the operator stores each peer's own key in a terminal · Desktop room
-grants. Each gateway keeps its own key; keys travel between operators, outside chat.
+**Group chat = the `groups.*` WS RPC surface (verified live 2026-12-22).** The gateway serves
+JSON-RPC on `/api/ws` (protocol `hermes-gateway-v1`); `hermes gateway attach` mints a
+single-use 30 s ticket — run with the **root** `HERMES_HOME` for the host-scoped caller.
+`mesh_rooms.py` wraps it (`mesh_room` tool):
 
-**Group chat = gateway-hosted rooms.** `gateway/hosted_rooms.py` owns room identity + the
-append-only event log (delivery/relay belong elsewhere); `hosted_room_router.py` adds
-`routing: auto` (a cheap model call picks members for unaddressed messages, deterministic
-rules first: @mention, @all, scheduled, in-thread); `hosted_room_peer.py` is the typed
-cross-gateway contract — **Desktop bootstraps an invitation but is never the issuer or
-courier; the target gateway verifies a scoped grant** (protocol v2, deliberately not
-wire-compatible with the v1 draft). Rooms slot in over the peer plumbing this plugin builds.
+- `groups.create {room_id, name, members}` — **room_id required**
+  (`^[A-Za-z0-9][A-Za-z0-9._:-]*$`; without it the owner-claim check answers a bare
+  `invalid_params`), roster 2–6 `{member_id, profile, handle, display_name?}`.
+- Seating (`gateway/session_hosted_members.py`): a profile-bound caller seats its own
+  profile plus the profiles its `hosted_rooms.profiles` entries name; a host-scoped caller
+  seats any served sibling. A profile-bound attach from a multiplexed profile fails at the
+  forward layer — attach at root.
+- `groups.send {room_id, event_id, payload: {thread_id, text}}` — **event_id required**
+  (any client string, normalized to `user:<sha>`); `thread_id: "main"`. The room driver
+  then runs member turns — members really answer (observed: `message.member` at seq 2).
+- `groups.list` / `groups.log` / `groups.state` / `groups.disband`.
+- Cross-gateway members (`target.kind: peer`) need the scoped-grant flow
+  (`groups.peer.invite`/`register`, protocol v2 — Desktop bootstraps, the target gateway
+  verifies) plus a room_link capability; this gateway reports it disabled
+  (`execution_policy_unsupported`) today, so the multi-host plane runs on `hermes peer dm`
+  while `mesh_room` seats the local (multiplexed) roster.
+
+**Scope, honestly:** verified end-to-end on one install = local multi-profile coordination.
+Cross-host *room* membership is the next step, not a proven claim.
 
 **Pitfalls learned live:**
 
