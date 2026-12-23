@@ -16,10 +16,12 @@ import mesh_channel as mc  # noqa: E402
 class FakeSSH:
     """Stands in for ssh: a dial makes the control socket, an exit removes it."""
 
-    def __init__(self, dead=(), held=False):
+    def __init__(self, dead=(), held=False, claim_fails=False):
         self.dead, self.dials, self.sent, self.held = set(dead), [], [], held
+        self.claim_fails, self.logs = claim_fails, set()
 
-    def __call__(self, state, argv):
+    def __call__(self, state, name, argv):
+        self.logs.add(name)
         sock = argv[argv.index("-S") + 1]
         if "-O" in argv:
             if argv[argv.index("-O") + 1] == "exit" and os.path.exists(sock):
@@ -28,6 +30,8 @@ class FakeSSH:
         if argv[-1] in ("claim", "release"):
             self.sent.append(argv[-1])
             self.held = self.held and argv[-1] != "release"
+            if argv[-1] == "claim" and self.claim_fails:
+                return 1, "mesh-hold.sh: not found"
             return 0, ""
         host = argv[-1].split("@")[1]
         self.dials.append(argv)
@@ -51,7 +55,7 @@ class ChannelTest(unittest.TestCase):
         self.write()
 
     def write(self, **changes):
-        link = {"user": "me", "channel": "lan", "remote": ["18661:8642"],
+        link = {"user": "me", "identity": "~/.ssh/id_mesh_test", "channel": "lan", "remote": ["18661:8642"],
                 "channels": {"lan": "192.0.2.10", "tailnet": "100.64.0.10"}, **changes}
         (self.dir / "channels.json").write_text(json.dumps({"links": {"gpu": link}}))
 
@@ -154,6 +158,30 @@ class ChannelTest(unittest.TestCase):
         self.write(channels={"lan": "192.0.2.10:2222"})
         argv = self.argv("lan")
         self.assertEqual((argv[argv.index("-p") + 1], argv[-1]), ("2222", "me@192.0.2.10"))
+
+    def test_link_without_identity_is_refused(self):
+        ssh = self.ssh()
+        self.write(identity="")
+        self.assertIn("identity is required", mc.mesh_command("up"))
+        self.assertEqual(ssh.dials, [])
+
+    def test_failed_claim_means_the_link_is_not_up(self):
+        self.ssh(claim_fails=True)
+        out = mc.mesh_command("up")
+        self.assertIn("claim failed", out)
+        self.assertFalse((self.dir / "gpu.sock").exists())
+
+    def test_failed_claim_on_a_switch_goes_back(self):
+        ssh = self.ssh()
+        mc.mesh_command("up")
+        ssh.claim_fails = True
+        self.assertIn("claim failed", mc.mesh_command("channel tailnet"))
+        self.assertEqual(self.saved(), "lan")
+
+    def test_each_link_logs_under_its_own_name(self):
+        ssh = self.ssh()
+        mc.mesh_command("up")
+        self.assertEqual(ssh.logs, {"gpu"})
 
     def test_option_like_values_are_refused(self):
         for bad in ({"channels": {"lan": "-oProxyCommand=x"}}, {"user": "-l"}, {"remote": ["0.0.0.0:1:2"]}):

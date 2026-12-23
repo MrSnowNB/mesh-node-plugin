@@ -262,8 +262,3 @@ def mesh_command(raw_args: str = "") -> str:
         return USAGE
     except (ChannelError, OSError) as exc:
         return f"mesh: {exc}"
-
-
-if __name__ == "__main__":
-    import sys
-    print(mesh_command(" ".join(sys.argv[1:])))

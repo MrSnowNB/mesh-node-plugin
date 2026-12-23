@@ -73,7 +73,7 @@ class SyncTest(unittest.TestCase):
 
     def config(self, bots):
         (self.root / "mesh" / "channels.json").write_text(json.dumps({
-            "links": {"gpu": {"user": "me", "channel": "lan", "channels": {"lan": "192.0.2.10"},
+            "links": {"gpu": {"user": "me", "identity": "~/.ssh/id_mesh_test", "channel": "lan", "channels": {"lan": "192.0.2.10"},
                               "local": ["18664:8642"]}},
             "room": {"id": "my-room", "bots": bots}}))
 

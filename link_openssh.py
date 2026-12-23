@@ -37,6 +37,8 @@ def _host_port(address: str) -> tuple[str, int]:
 def validate(link: dict, spec: dict) -> None:
     if not USER_RE.fullmatch(str(link.get("user", ""))):
         raise ValueError("user is missing or invalid")
+    if not str(link.get("identity", "")).strip():
+        raise ValueError("identity is required, or ssh may use a key that opens a shell")
     address = str(spec.get("address", ""))
     if not HOST_RE.fullmatch(address) or not 0 < _host_port(address)[1] < 65536:
         raise ValueError(f"bad address {address!r}")
@@ -54,9 +56,10 @@ def _socket(state: Path, name: str) -> str:
     return str(state / f"{name}.sock")
 
 
-def _run(state: Path, argv: list[str]) -> tuple[int, str]:
+def _run(state: Path, name: str, argv: list[str]) -> tuple[int, str]:
     # stderr goes to a file: a backgrounded ssh keeps it open, and a pipe would never reach EOF.
-    with open(state / "ssh.log", "w+") as err:
+    # One file per link, so one link's ssh output is never read as another's failure.
+    with open(state / f"ssh-{name}.log", "w+") as err:
         try:
             code = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                   stderr=err, timeout=SSH_TIMEOUT_S).returncode
@@ -96,14 +99,19 @@ def up(state: Path, name: str, link: dict, spec: dict) -> str:
     """Connect. A chat port still held by our own dead link is released first."""
     why = ""
     for attempt in range(3):
-        code, why = _run(state, dial_argv(state, name, link, spec))
+        code, why = _run(state, name, dial_argv(state, name, link, spec))
         if code == 0:
-            _run(state, ["ssh", "-S", _socket(state, name), name, "claim"])
-            return ""
+            # Without a claim the far side cannot release this link if it dies, and every channel
+            # would then fail on the held port. A link that cannot claim is not up.
+            code, why = _run(state, name, ["ssh", "-S", _socket(state, name), name, "claim"])
+            if code == 0:
+                return ""
+            down(state, name, link)
+            return f"claim failed: {why or f'exit {code}'}"
         if "forward" not in why.lower():
             break
-        _run(state, ["ssh", "-F", "/dev/null", "-T", "-S", "none",
-                     *_login_argv(state, name, link, spec), "release"])
+        _run(state, name, ["ssh", "-F", "/dev/null", "-T", "-S", "none",
+                           *_login_argv(state, name, link, spec), "release"])
         time.sleep(1 + attempt)
     return why or "ssh failed"
 
@@ -112,7 +120,7 @@ def down(state: Path, name: str, link: dict) -> None:
     path = _socket(state, name)
     if not os.path.exists(path):
         return
-    _run(state, ["ssh", "-S", path, "-O", "exit", name])
+    _run(state, name, ["ssh", "-S", path, "-O", "exit", name])
     for _ in range(20):
         if not os.path.exists(path):
             return
@@ -122,4 +130,4 @@ def down(state: Path, name: str, link: dict) -> None:
 
 def check(state: Path, name: str, link: dict) -> bool:
     path = _socket(state, name)
-    return os.path.exists(path) and _run(state, ["ssh", "-S", path, "-O", "check", name])[0] == 0
+    return os.path.exists(path) and _run(state, name, ["ssh", "-S", path, "-O", "check", name])[0] == 0
