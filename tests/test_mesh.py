@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import socket
 import sys
 import tempfile
@@ -216,6 +217,53 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(out["refused"][0]["subnet"], "100.64.0.0/10")
 
 
+class ScanConfigTests(unittest.TestCase):
+    """scan()'s defaults come from the mesh_node.* config; tool arguments win."""
+
+    def _spy(self):
+        calls = []
+
+        def fake_probe(host, port, timeout, **kwargs):
+            calls.append((host, port, timeout))
+            return None
+
+        return calls, fake_probe
+
+    def test_timeout_from_config(self):
+        calls, fake = self._spy()
+        with mock.patch.object(mesh, "_mesh_config", return_value={"timeout": "0.05"}), \
+             mock.patch.object(mesh, "probe", side_effect=fake), \
+             mock.patch.object(mesh, "_peer_list", return_value=[]):
+            mesh.scan(subnets=["127.0.0.1/32"], ports=[1])
+        self.assertEqual(calls, [("127.0.0.1", 1, 0.05)])
+
+    def test_timeout_arg_wins_over_config(self):
+        calls, fake = self._spy()
+        with mock.patch.object(mesh, "_mesh_config", return_value={"timeout": "0.05"}), \
+             mock.patch.object(mesh, "probe", side_effect=fake), \
+             mock.patch.object(mesh, "_peer_list", return_value=[]):
+            mesh.scan(subnets=["127.0.0.1/32"], ports=[1], timeout=2.0)
+        self.assertEqual(calls[0][2], 2.0)
+
+    def test_timeout_garbage_config_falls_back(self):
+        calls, fake = self._spy()
+        with mock.patch.object(mesh, "_mesh_config", return_value={"timeout": "abc"}), \
+             mock.patch.object(mesh, "probe", side_effect=fake), \
+             mock.patch.object(mesh, "_peer_list", return_value=[]):
+            mesh.scan(subnets=["127.0.0.1/32"], ports=[1])
+        self.assertEqual(calls[0][2], mesh.DEFAULT_TIMEOUT_S)
+
+    def test_handler_timeout_from_config(self):
+        calls, fake = self._spy()
+        with mock.patch.object(mesh, "_mesh_config", return_value={"timeout": "0.05"}), \
+             mock.patch.object(mesh, "probe", side_effect=fake), \
+             mock.patch.object(mesh, "_peer_list", return_value=[]):
+            raw = mesh._scan_handler({"subnets": ["127.0.0.1/32"], "ports": [1]})
+        out = json.loads(raw)
+        self.assertEqual(out["hosts_probed"], 1)
+        self.assertEqual(calls[0][2], 0.05)
+
+
 class MeshConfigTests(unittest.TestCase):
     def _write(self, tmp, text):
         path = os.path.join(tmp, "config.yaml")
@@ -223,21 +271,38 @@ class MeshConfigTests(unittest.TestCase):
             f.write(text)
         return path
 
-    def test_inline_list_and_timeout(self):
+    def _cfg(self, text):
         with tempfile.TemporaryDirectory() as tmp:
-            self._write(tmp, "other: 1\nmesh_node:\n  subnets: [10.0.0.0/24, 10.1.0.0/24]\n"
-                             "  timeout: 2.5\n")
+            self._write(tmp, text)
             with mock.patch.object(mesh, "_hermes_home", return_value=tmp):
-                cfg = mesh._mesh_config()
-            self.assertEqual(cfg["subnets"], ["10.0.0.0/24", "10.1.0.0/24"])
-            self.assertEqual(cfg["timeout"], "2.5")
+                return mesh._mesh_config()
 
-    def test_ports_skipped(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            self._write(tmp, "mesh_node:\n  ports: [8642]\n  timeout: 1.0\n")
-            with mock.patch.object(mesh, "_hermes_home", return_value=tmp):
-                cfg = mesh._mesh_config()
-            self.assertNotIn("ports", cfg)
+    def test_inline_list_and_timeout(self):
+        cfg = self._cfg("other: 1\nmesh_node:\n  subnets: [10.0.0.0/24, 10.1.0.0/24]\n"
+                        "  timeout: 2.5\n")
+        self.assertEqual(cfg["subnets"], ["10.0.0.0/24", "10.1.0.0/24"])
+        self.assertEqual(cfg["timeout"], "2.5")
+
+    def test_block_list_subnets(self):
+        cfg = self._cfg("other: 1\nmesh_node:\n  subnets:\n    - 10.0.0.0/24\n    - 10.1.0.0/24\n"
+                        "  timeout: 2.5\n")
+        self.assertEqual(cfg["subnets"], ["10.0.0.0/24", "10.1.0.0/24"])
+        self.assertEqual(cfg["timeout"], "2.5")
+
+    def test_block_list_ports(self):
+        cfg = self._cfg("mesh_node:\n  ports:\n    - 8642\n    - 9000\n")
+        self.assertEqual(cfg["ports"], ["8642", "9000"])
+
+    def test_flow_list_ports_parsed(self):
+        cfg = self._cfg("mesh_node:\n  ports: [8642]\n  timeout: 1.0\n")
+        self.assertEqual(cfg["ports"], ["8642"])
+
+    def test_quoted_block_items(self):
+        cfg = self._cfg("mesh_node:\n  subnets:\n    - '10.0.0.0/24'\n    - \"10.1.0.0/24\"\n")
+        self.assertEqual(cfg["subnets"], ["10.0.0.0/24", "10.1.0.0/24"])
+
+    def test_empty_keys_dropped(self):
+        self.assertEqual(self._cfg("mesh_node:\n  subnets:\n  ports: []\n"), {})
 
     def test_missing_file(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -290,6 +355,11 @@ class ConnectTests(unittest.TestCase):
             out = mesh.connect("peer-a", "10.0.0.5:8642")
         self.assertEqual(out["stage"], "pre-check")
         self.assertEqual(out["url"], "http://10.0.0.5:8642")
+
+    def test_no_answer_names_the_probed_host_port(self):
+        with mock.patch.object(mesh, "probe", return_value=None):
+            out = mesh.connect("peer-a", "10.0.0.5:9999")
+        self.assertIn("10.0.0.5:9999", out["error"])
 
     def test_register_key_set(self):
         proc = mock.Mock(returncode=0)
@@ -359,6 +429,26 @@ class ChatTests(unittest.TestCase):
              mock.patch.object(mesh.subprocess, "run", side_effect=fake_run):
             mesh.chat(action="join", peer="peer-a", message="custom hello")
         self.assertEqual(calls[0][4], "custom hello")
+
+
+class VersionTests(unittest.TestCase):
+    def test_matches_manifest(self):
+        manifest = (Path(__file__).resolve().parent.parent / "plugin.yaml").read_text(encoding="utf-8")
+        m = re.search(r"^version:\s*(\S+)", manifest, re.MULTILINE)
+        self.assertIsNotNone(m)
+        self.assertEqual(mesh.MESH_VERSION, m.group(1))
+
+    def test_join_template_carries_version(self):
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            return mock.Mock(returncode=0, stdout="sent", stderr="")
+
+        with mock.patch.object(mesh, "_peer_list", return_value=[{"name": "peer-a"}]), \
+             mock.patch.object(mesh.subprocess, "run", side_effect=fake_run):
+            mesh.chat(action="join", peer="peer-a")
+        self.assertIn(mesh.MESH_VERSION, calls[0][4])
 
 
 class HandlerEnvelopeTests(unittest.TestCase):

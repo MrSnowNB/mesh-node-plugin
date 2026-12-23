@@ -57,7 +57,8 @@ hermes plugins install MrSnowNB/mesh-node-plugin
 hermes plugins enable mesh-node
 ```
 
-Config (`mesh_node.*`): `subnets`, `ports` (default 8642), `timeout`.
+Config (`mesh_node.*`): `subnets`, `ports` (default 8642), `timeout` — scalars or block/flow
+YAML lists; tool arguments win over the config.
 
 Sibling seating (root config, once per house):
 

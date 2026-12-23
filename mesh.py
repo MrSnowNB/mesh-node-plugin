@@ -11,6 +11,10 @@ The update to the Mesh-Node idea: nodes are compute + communicate, and the stock
 3. ``mesh_chat``    — the join handshake: a ``hermes peer dm`` to each connected peer, and
                      the hosted-room bootstrap path for real group chats.
 
+Config: ``mesh_node.*`` in ``config.yaml`` sets the scan defaults — ``subnets``, ``ports``,
+``timeout``, as scalars or block/flow YAML lists. Tool arguments win; the config only fills
+what the caller leaves out.
+
 Stdlib only; no Hermes imports (public-plugin-API rule). Shells out to the ``hermes`` CLI
 for peer registration, exactly like a human would.
 """
@@ -29,6 +33,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Optional
 
+MESH_VERSION = "0.1.1"  # single source; VersionTests guards it against plugin.yaml
 DEFAULT_PORTS = (8642,)
 MAX_SUBNET_HOSTS = 4096
 DEFAULT_TIMEOUT_S = 1.2
@@ -112,10 +117,12 @@ def probe(host: str, port: int, timeout: float = DEFAULT_TIMEOUT_S,
 
 
 def scan(subnets: Optional[list[str]] = None, ports: Optional[list[int]] = None,
-         timeout: float = DEFAULT_TIMEOUT_S) -> dict:
+         timeout: Optional[float] = None) -> dict:
     cfg = _mesh_config()
     subnets = subnets or cfg.get("subnets") or local_subnets()
     ports = [int(p) for p in (ports or cfg.get("ports") or DEFAULT_PORTS)]
+    if timeout is None:
+        timeout = _config_timeout(cfg)
     targets = []
     refused: list[dict] = []
     for spec in subnets:
@@ -123,12 +130,10 @@ def scan(subnets: Optional[list[str]] = None, ports: Optional[list[int]] = None,
             targets.extend((host, port) for host in _expand(spec) for port in ports)
         except ValueError as exc:
             refused.append({"subnet": spec, "reason": str(exc)})
-    hosts_seen: set[str] = set()
     hits: list[dict] = []
     with ThreadPoolExecutor(max_workers=64) as pool:
         for hit in pool.map(lambda t: probe(t[0], t[1], timeout), targets):
             if hit:
-                hosts_seen.add(hit["host"])
                 hits.append(hit)
     return {"subnets": subnets, "ports": ports, "hosts_probed": len({t[0] for t in targets}),
             "refused": refused,
@@ -136,8 +141,20 @@ def scan(subnets: Optional[list[str]] = None, ports: Optional[list[int]] = None,
             "known_peers": _peer_list()}
 
 
+def _config_timeout(cfg: dict) -> float:
+    """``mesh_node.timeout`` as a float; missing or garbage falls back to the default."""
+    raw = cfg.get("timeout")
+    try:
+        return float(raw) if raw not in (None, "") else DEFAULT_TIMEOUT_S
+    except (TypeError, ValueError):
+        return DEFAULT_TIMEOUT_S
+
+
 def _mesh_config() -> dict:
-    """mesh_node.* settings, best effort from config.yaml (plain reads; the host owns writes)."""
+    """mesh_node.* settings from config.yaml — best effort, plain reads (the host owns
+    writes). Values parse from scalars (``timeout: 2.5``), flow lists
+    (``subnets: [a, b]``) and block lists (``subnets:`` followed by ``- item`` lines).
+    A key left empty with no items under it is dropped, not stored as an empty value."""
     path = os.path.join(_hermes_home(), "config.yaml")
     try:
         text = open(path, encoding="utf-8").read()
@@ -147,18 +164,28 @@ def _mesh_config() -> dict:
     if not section:
         return {}
     out: dict[str, Any] = {}
+    last: Optional[str] = None
     for line in section.group(1).splitlines():
+        item = re.match(r"\s+-\s*(.+?)\s*$", line)
+        if item and last is not None:
+            bucket = out.get(last)
+            if not isinstance(bucket, list):
+                bucket = []
+                out[last] = bucket
+            bucket.append(item.group(1).strip().strip("'\""))
+            continue
         m = re.match(r"\s+([a-z_]+):\s*(.*)", line)
         if not m:
             continue
         key, value = m.group(1), m.group(2).strip()
-        if key == "ports":
-            continue  # list form handled by the caller's yaml if present; default ports stand
-        if value.startswith("[") and value.endswith("]"):
+        last = key
+        if value == "":
+            out.setdefault(key, [])  # a block list may follow; dropped if it never does
+        elif value.startswith("[") and value.endswith("]"):
             out[key] = [v.strip().strip("'\"") for v in value[1:-1].split(",") if v.strip()]
         else:
             out[key] = value.strip("'\"")
-    return out
+    return {k: v for k, v in out.items() if v != []}
 
 
 def _peer_list() -> list[dict]:
@@ -202,7 +229,7 @@ def connect(name: str, url: str, timeout: float = 6.0) -> dict:
     hit = probe(host, port, timeout)
     if not hit or not hit.get("hermes"):
         return {"ok": False, "stage": "pre-check", "url": url,
-                "error": "no Hermes gateway answered at that URL"}
+                "error": f"no Hermes gateway answered at {host}:{port}"}
     proc = subprocess.run(["hermes", "peer", "add", name, "--url", url],
                           capture_output=True, text=True, timeout=30)
     row = next((p for p in _peer_list() if p["name"] == name), {})
@@ -237,7 +264,7 @@ def chat(action: str = "join", peer: str = "", message: str = "", sender: str = 
     results = []
     for name in peers:
         body = message or JOIN_TEMPLATE.format(sender=sender, machine=socket.gethostname(),
-                                               version="0.1.0")
+                                               version=MESH_VERSION)
         proc = subprocess.run(["hermes", "peer", "dm", name, body],
                               capture_output=True, text=True, timeout=180)
         results.append({"peer": name, "ok": proc.returncode == 0,
@@ -252,7 +279,9 @@ SCAN_SCHEMA = {
     "description": "Sweep local subnets/tailnet for Hermes gateways and list known peers. "
                    "Fingerprints via /v1/capabilities: a keyed gateway's 401 gateway_auth_error "
                    "proves it is Hermes without a credential. Subnets over the 4096-address cap "
-                   "are refused and listed in the result's refused field instead of vanishing.",
+                   "are refused and listed in the result's refused field instead of vanishing. "
+                   "Omitted arguments fall back to the mesh_node.* config (subnets, ports, "
+                   "timeout).",
     "parameters": {
         "type": "object",
         "properties": {
@@ -298,8 +327,9 @@ CHAT_SCHEMA = {
 
 def _scan_handler(args, **kwargs):
     try:
+        timeout = args.get("timeout")
         return json.dumps(scan(args.get("subnets"), args.get("ports"),
-                               float(args.get("timeout") or DEFAULT_TIMEOUT_S)))
+                               float(timeout) if timeout not in (None, "") else None))
     except Exception as exc:
         return json.dumps({"ok": False, "error": str(exc)[:200]})
 
