@@ -117,11 +117,12 @@ def scan(subnets: Optional[list[str]] = None, ports: Optional[list[int]] = None,
     subnets = subnets or cfg.get("subnets") or local_subnets()
     ports = [int(p) for p in (ports or cfg.get("ports") or DEFAULT_PORTS)]
     targets = []
+    refused: list[dict] = []
     for spec in subnets:
         try:
             targets.extend((host, port) for host in _expand(spec) for port in ports)
         except ValueError as exc:
-            targets = targets  # keep going; record below
+            refused.append({"subnet": spec, "reason": str(exc)})
     hosts_seen: set[str] = set()
     hits: list[dict] = []
     with ThreadPoolExecutor(max_workers=64) as pool:
@@ -130,6 +131,7 @@ def scan(subnets: Optional[list[str]] = None, ports: Optional[list[int]] = None,
                 hosts_seen.add(hit["host"])
                 hits.append(hit)
     return {"subnets": subnets, "ports": ports, "hosts_probed": len({t[0] for t in targets}),
+            "refused": refused,
             "hits": sorted(hits, key=lambda h: (h["host"], h["port"])),
             "known_peers": _peer_list()}
 
@@ -249,7 +251,8 @@ SCAN_SCHEMA = {
     "name": "mesh_scan",
     "description": "Sweep local subnets/tailnet for Hermes gateways and list known peers. "
                    "Fingerprints via /v1/capabilities: a keyed gateway's 401 gateway_auth_error "
-                   "proves it is Hermes without a credential.",
+                   "proves it is Hermes without a credential. Subnets over the 4096-address cap "
+                   "are refused and listed in the result's refused field instead of vanishing.",
     "parameters": {
         "type": "object",
         "properties": {

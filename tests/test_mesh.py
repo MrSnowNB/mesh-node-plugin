@@ -190,6 +190,31 @@ class ScanTests(unittest.TestCase):
         finally:
             stub.stop()
 
+    def test_too_wide_subnet_refused_and_recorded(self):
+        with mock.patch.object(mesh, "_mesh_config", return_value={}), \
+             mock.patch.object(mesh, "_peer_list", return_value=[]):
+            out = mesh.scan(subnets=["100.64.0.0/10"], ports=[8642], timeout=0.1)
+        self.assertEqual(out["hosts_probed"], 0)
+        self.assertEqual(out["hits"], [])
+        self.assertEqual(len(out["refused"]), 1)
+        self.assertEqual(out["refused"][0]["subnet"], "100.64.0.0/10")
+        self.assertIn("spans 4194304", out["refused"][0]["reason"])
+        self.assertIn("cap 4096", out["refused"][0]["reason"])
+
+    def test_refused_does_not_stop_the_sweep(self):
+        stub = StubServer("keyed")
+        try:
+            with mock.patch.object(mesh, "_mesh_config", return_value={}), \
+                 mock.patch.object(mesh, "_peer_list", return_value=[]):
+                out = mesh.scan(subnets=["100.64.0.0/10", "127.0.0.1/32"],
+                                ports=[stub.port], timeout=1.0)
+        finally:
+            stub.stop()
+        self.assertEqual(out["hosts_probed"], 1)
+        self.assertEqual(len(out["hits"]), 1)
+        self.assertEqual(len(out["refused"]), 1)
+        self.assertEqual(out["refused"][0]["subnet"], "100.64.0.0/10")
+
 
 class MeshConfigTests(unittest.TestCase):
     def _write(self, tmp, text):
@@ -338,12 +363,13 @@ class ChatTests(unittest.TestCase):
 
 class HandlerEnvelopeTests(unittest.TestCase):
     def test_scan_handler_bad_subnet_survives(self):
-        # _expand raises inside scan's target loop; scan catches ValueError per spec
+        # _expand raises inside scan's target loop; the refusal is recorded, not swallowed
         with mock.patch.object(mesh, "_mesh_config", return_value={}), \
              mock.patch.object(mesh, "_peer_list", return_value=[]):
             raw = mesh._scan_handler({"subnets": ["100.64.0.0/10"]})
         out = json.loads(raw)
         self.assertIn("hits", out)  # either it scanned or reported; not a crash
+        self.assertEqual(out["refused"][0]["subnet"], "100.64.0.0/10")
 
 
 if __name__ == "__main__":

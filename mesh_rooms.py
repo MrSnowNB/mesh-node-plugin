@@ -17,6 +17,9 @@ Contract facts learned live (2026-12-22, this install):
   hide this split — the module looked host-scoped no matter who imported it.
 - ``groups.send`` needs ``event_id`` (a client string; the server normalizes it to
   ``user:<sha>``) and ``payload {thread_id, text}``; ``thread_id: "main"`` works.
+- A **profile-bound** ``groups.send`` on a host-owned room is ``permission_denied``; the
+  host-scoped caller sends it, and it lands as ``message.user`` with actor ``desktop``,
+  not a member line. Member lines come from member-identity sends.
 - Tombstone reads (verified live 2026-12-22): ``groups.log`` on a disbanded room needs
   ``include_disbanded`` — without it a bare ``invalid_params``; ``groups.state`` silently
   answers ``{}`` without it. Both then read fine from either scope. The gateway's
