@@ -1,0 +1,15 @@
+# Keeps this machine's mesh links up and its room seated. Install:
+#   cp systemd/mesh-link.service ~/.config/systemd/user/ && systemctl --user enable --now mesh-link
+[Unit]
+Description=Mesh-Node links and seats
+StartLimitIntervalSec=0
+
+[Service]
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.hermes/hermes-agent/venv/bin/python %h/.hermes/plugins/mesh-node/mesh_sync.py watch
+Restart=always
+RestartSec=5
+KillMode=process
+
+[Install]
+WantedBy=default.target
