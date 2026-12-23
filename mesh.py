@@ -6,9 +6,8 @@ The update to the Mesh-Node idea: nodes are compute + communicate, and the stock
 1. ``mesh_scan``   — sweep subnets for Hermes gateways (fingerprinted by their own
                      ``/v1/capabilities`` answer: a keyed gateway's 401 ``gateway_auth_error``
                      proves it is Hermes without any credential).
-2. ``mesh_connect`` — register a discovered gateway as a peer (``hermes peer add`` contract:
-                     ``bot_peers`` in config.yaml, ``HERMES_PEER_<NAME>_KEY`` in .env),
-                     verified with a keyed request before and after.
+2. ``mesh_connect`` — register a discovered gateway as a peer by URL (``hermes peer add``);
+                     the operator stores its key with Hermes's own command, outside the chat.
 3. ``mesh_chat``    — the join handshake: a ``hermes peer dm`` to each connected peer, and
                      the hosted-room bootstrap path for real group chats.
 
@@ -25,6 +24,7 @@ import re
 import socket
 import subprocess
 import urllib.error
+import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Optional
@@ -40,16 +40,6 @@ NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 
 def _hermes_home() -> str:
     return os.environ.get("HERMES_HOME") or os.path.expanduser("~/.hermes")
-
-
-def _env_files() -> list[str]:
-    """Profile .env first, then the install root's (peer keys are stored at the root)."""
-    home = _hermes_home()
-    files = [os.path.join(home, ".env")]
-    root = home.rstrip("/").rsplit("/profiles/", 1)[0] if "/profiles/" in home else ""
-    if root:
-        files.append(os.path.join(root, ".env"))
-    return files
 
 
 def local_subnets() -> list[str]:
@@ -194,64 +184,42 @@ def _normalize_url(url: str) -> str:
     return url.rstrip("/")
 
 
-def _keyed_probe(url: str, key: str, timeout: float) -> dict:
-    """A keyed GET /v1/models: the same auth the peer CLI uses."""
-    req = urllib.request.Request(f"{url}/v1/models",
-                                 headers={"Authorization": f"Bearer {key}"})
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return {"ok": resp.status == 200, "status": resp.status}
-    except urllib.error.HTTPError as exc:
-        return {"ok": exc.code == 200, "status": exc.code}
-    except Exception as exc:
-        return {"ok": False, "status": None, "error": str(exc)[:120]}
+def connect(name: str, url: str, timeout: float = 6.0) -> dict:
+    """Confirm the URL is a Hermes gateway, then register it as a peer by URL only.
 
-
-def _existing_key(name: str) -> str:
-    env_file_var = f"HERMES_PEER_{name.upper().replace('-', '_')}_KEY"
-    for env_file in _env_files():
-        try:
-            for line in open(env_file, encoding="utf-8"):
-                if line.startswith(f"{env_file_var}="):
-                    return line.split("=", 1)[1].strip().strip('"').strip("'")
-        except OSError:
-            pass
-    return ""
-
-
-def connect(name: str, url: str, key: str = "", timeout: float = 6.0) -> dict:
-    """Verify a gateway answers with the key, register it as a peer, verify again."""
+    The peer's key never passes through this tool: it would land in the tool call, the chat
+    transcript and the process list. The operator stores it with Hermes's own command, in a
+    terminal, and the first ``hermes peer dm`` is the keyed check.
+    """
     if not NAME_RE.match(name or ""):
         return {"ok": False, "error": f"name '{name}' must match {NAME_RE.pattern}"}
-    if not key:
-        key = _existing_key(name) or str(_mesh_config().get("bootstrap_key", ""))
-    if not key:
-        return {"ok": False, "error": f"no key for '{name}': pass one, or set HERMES_PEER_{name.upper()}_KEY "
-                                      "or mesh_node.bootstrap_key"}
     url = _normalize_url(url)
-    host, port = url.split("://", 1)[1].rsplit(":", 1) if url.count(":") > 1 else (url.split("://")[1], "80")
-    try:
-        port = int(port)
-    except ValueError:
-        port = 80 if url.startswith("http://") else 443
-    before = _keyed_probe(url, key, timeout)
-    if not before["ok"]:
-        return {"ok": False, "stage": "pre-check", "status": before.get("status"),
-                "error": "gateway did not accept the key (401 = wrong key; none = not a gateway)"}
-    proc = subprocess.run(["hermes", "peer", "add", name, "--url", url, "--key", key],
+    parts = urllib.parse.urlsplit(url)
+    host = parts.hostname or ""
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    hit = probe(host, port, timeout)
+    if not hit or not hit.get("hermes"):
+        return {"ok": False, "stage": "pre-check", "url": url,
+                "error": "no Hermes gateway answered at that URL"}
+    proc = subprocess.run(["hermes", "peer", "add", name, "--url", url],
                           capture_output=True, text=True, timeout=30)
-    after = _keyed_probe(url, key, timeout)
-    return {"ok": proc.returncode == 0 and after["ok"], "stage": "connected",
-            "name": name, "url": url, "add_output": (proc.stdout or proc.stderr).strip()[:200],
-            "verified": after["ok"]}
+    row = next((p for p in _peer_list() if p["name"] == name), {})
+    key_set = row.get("credential", "").lower() == "key set"
+    out = {"ok": proc.returncode == 0, "stage": "registered", "name": name, "url": url,
+           "gateway_auth": hit.get("auth"), "key_set": key_set}
+    if not key_set:
+        out["operator_step"] = (f"The operator stores this peer's API_SERVER_KEY in a terminal: "
+                                f"hermes peer add {name} --url {url} --key <key>")
+    return out
 
 
 # ── mesh chat ────────────────────────────────────────────────────────────────
 
 
 JOIN_TEMPLATE = ("Mesh join from 🤖 {sender} on {machine}: this gateway runs mesh-node "
-                 "{version} and joined the scan autonomously. Answer with your gateway's "
-                 "name and mesh-node peer key so we can register each other as peers.")
+                 "{version} and found yours on a scan. Answer with your gateway's name and "
+                 "the URL it answers on. Keys travel between the operators directly, outside "
+                 "this chat.")
 
 
 def chat(action: str = "join", peer: str = "", message: str = "", sender: str = "") -> dict:
@@ -297,15 +265,14 @@ SCAN_SCHEMA = {
 
 CONNECT_SCHEMA = {
     "name": "mesh_connect",
-    "description": "Register a discovered Hermes gateway as a peer: keyed pre-check, "
-                   "hermes peer add, keyed verify. Key from arg, existing peer env, or "
-                   "mesh_node.bootstrap_key.",
+    "description": "Register a discovered Hermes gateway as a peer: unkeyed fingerprint "
+                   "check, then hermes peer add with the URL only. The result says whether the "
+                   "operator has stored the peer's key; the operator stores it in a terminal.",
     "parameters": {
         "type": "object",
         "properties": {
             "name": {"type": "string", "description": "peer label, ^[a-z0-9][a-z0-9_-]{0,63}$"},
             "url": {"type": "string", "description": "gateway base URL, e.g. http://<tailnet-ip>:8642"},
-            "key": {"type": "string", "description": "the target gateway's API_SERVER_KEY (optional if already saved)"},
         },
         "required": ["name", "url"],
     },
@@ -336,8 +303,7 @@ def _scan_handler(args, **kwargs):
 
 def _connect_handler(args, **kwargs):
     try:
-        return json.dumps(connect(str(args.get("name") or ""), str(args.get("url") or ""),
-                                  str(args.get("key") or "")))
+        return json.dumps(connect(str(args.get("name") or ""), str(args.get("url") or "")))
     except Exception as exc:
         return json.dumps({"ok": False, "error": str(exc)[:200]})
 

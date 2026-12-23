@@ -1,7 +1,7 @@
 manifest_version: 2
 name: mesh-node
 version: 0.1.0
-description: "The Mesh-Node update: nodes that find each other. mesh_scan sweeps local subnets and the tailnet for Hermes gateways (a keyed gateway's own 401 gateway_auth_error proves it is Hermes, no credential needed), mesh_connect registers a discovered gateway as a verified peer (hermes peer add contract), mesh_chat sends the join handshake into the mesh group chat. Stdlib only; discovery, connect and chat ride the stock api_server platform — no new server surface."
+description: "The Mesh-Node update: nodes that find each other. mesh_scan sweeps local subnets and the tailnet for Hermes gateways (a keyed gateway's own 401 gateway_auth_error proves it is Hermes, no credential needed), mesh_connect registers a discovered gateway as a peer by URL (hermes peer add; the operator stores its key), mesh_chat sends the join handshake into the mesh group chat. Stdlib only; discovery, connect and chat ride the stock api_server platform — no new server surface."
 author: Mark Snow Jr (GarageAGI)
 license: MIT
 homepage: https://github.com/Mesh-Node/mesh-node-plugin
@@ -19,7 +19,6 @@ config_keys:
   - mesh_node.subnets
   - mesh_node.ports
   - mesh_node.timeout
-  - mesh_node.bootstrap_key
 config_schema:
   subnets:
     type: array
@@ -33,7 +32,3 @@ config_schema:
     type: number
     default: 1.2
     description: "Per-probe TCP timeout in seconds."
-  bootstrap_key:
-    type: string
-    default: ""
-    description: "Shared mesh key tried by mesh_connect when no per-peer key exists. Every node in the mesh holds the same API_SERVER_KEY, or the key is exchanged once out of band."

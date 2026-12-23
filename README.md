@@ -14,7 +14,7 @@ needed for a first join; the scan is the beacon.
 | Tool | What it does |
 |---|---|
 | `mesh_scan` | Sweep subnets/tailnet for Hermes gateways (fingerprint via the 401); merge in `hermes peer list` |
-| `mesh_connect` | Keyed pre-check → `hermes peer add` → keyed verify. Key from arg, saved peer env, or `mesh_node.bootstrap_key` |
+| `mesh_connect` | Fingerprint pre-check → `hermes peer add` with the URL only → reports whether the operator has stored the peer's key |
 | `mesh_chat` | Join handshake: `hermes peer dm` each peer the join template |
 | `mesh_room` | Hosted group chat over the gateway's `groups.*` WS RPC: create / send / list / log / state / disband |
 
@@ -22,9 +22,10 @@ needed for a first join; the scan is the beacon.
 
 1. **Scan** — `mesh_scan` with the planes in play (local /24s; named tailnet /24s — a /10
    is 65k hosts, the cap refuses >4096).
-2. **Connect** — `mesh_connect` each hit. Trust models: manual key, shared bootstrap key,
-   key-carrying handshake DM, or Desktop room grants.
-3. **Join the chat** — `mesh_chat` DMs the join template; peers answer with name + key;
+2. **Connect** — `mesh_connect` each hit. The operator stores each peer's key in a terminal
+   (`hermes peer add <name> --url <url> --key <key>`), or the room uses Desktop grants. Keys stay
+   out of tool calls and chat.
+3. **Join the chat** — `mesh_chat` DMs the join template; peers answer with name + URL;
    connect them back. `mesh_room action=create` seats the roster into a real group chat —
    the room driver runs member turns, so agents coordinate in the room.
 
@@ -51,7 +52,7 @@ hermes plugins install Mesh-Node/mesh-node-plugin
 hermes plugins enable mesh-node
 ```
 
-Config (`mesh_node.*`): `subnets`, `ports` (default 8642), `timeout`, `bootstrap_key`.
+Config (`mesh_node.*`): `subnets`, `ports` (default 8642), `timeout`.
 
 Sibling seating (root config, once per house):
 

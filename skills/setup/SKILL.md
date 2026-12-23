@@ -19,14 +19,14 @@ every gateway already answers `/v1/capabilities`, and a keyed gateway's own 401
    - Tailnet: the CGNAT range `100.64.0.0/10` is too wide (cap 4096 hosts) — sweep the
      known /24s or name nodes explicitly.
    Hits come back `{host, port, hermes: true, auth: "keyed"|"open"}`.
-2. **Connect** — `mesh_connect name url key`. The key is the target gateway's
-   `API_SERVER_KEY` (from its `~/.hermes/.env`). Sources, in order: the argument,
-   an existing `HERMES_PEER_<NAME>_KEY`, or `mesh_node.bootstrap_key` (a shared mesh key —
-   every node holds the same one, or it is exchanged once out of band). Registration is
-   `hermes peer add`: `bot_peers` in config.yaml + the key in `.env`. Verified keyed
-   before and after.
+2. **Connect** — `mesh_connect name url`. It confirms the URL is a Hermes gateway, then
+   registers it with `hermes peer add` using the URL only. The result's `key_set` says
+   whether the peer's key is stored. When it is false, hand the operator the
+   `operator_step` line: the operator runs it in a terminal with the target gateway's
+   `API_SERVER_KEY`, which keeps the key out of tool calls, transcripts and process lists.
+   The first `hermes peer dm` is the keyed check.
 3. **Join the chat** — `mesh_chat action=join` DMs the join template to every peer via
-   `hermes peer dm`. Peers answer with their name + key; connect them back. That is the
+   `hermes peer dm`. Peers answer with their name + URL; connect them back. That is the
    mesh: every node knows every other node.
 
 ## Group chat (hosted rooms) — the `groups.*` surface
@@ -65,10 +65,10 @@ separate lists that meet at the dial).
 
 | Model | How nodes get keys |
 |---|---|
-| Manual | Human pastes `API_SERVER_KEY` once per pairing |
-| Bootstrap | `mesh_node.bootstrap_key` shared across the mesh (same key everywhere) |
-| Handshake | Join DM carries the key; both sides `mesh_connect` each other |
+| Manual | The operator stores each peer's own `API_SERVER_KEY` once per pairing, in a terminal |
 | Desktop grant | Rooms carry scoped grants; no raw key exchange |
+
+Each gateway keeps its own key, and keys travel between operators directly, outside chat.
 
 ## Pitfalls
 
@@ -76,7 +76,8 @@ separate lists that meet at the dial).
 - A gateway bound to `127.0.0.1:8642` (loopback-only) is invisible to a LAN scan — it needs
   a tailscale bind or an SSH-plane peer entry (`http://127.0.0.1:<forwarded>`).
 - `hermes peer add` is idempotent (register-or-update); re-scanning never duplicates.
-- The 401 fingerprint needs no key, but `mesh_connect` does — scan finds, connect joins.
+- The 401 fingerprint needs no key. `mesh_connect` registers the URL, the operator stores the
+  key, and the first `hermes peer dm` is the keyed check — scan finds, connect joins.
 - Peer names are `^[a-z0-9][a-z0-9_-]{0,63}$`; the env var uppercases and dash→underscore.
 - WS tickets are single-use, 30 s: mint one per connection.
 - `groups.create` without `room_id` → bare `invalid_params` (owner-claim check); same for

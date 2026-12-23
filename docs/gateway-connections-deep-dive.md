@@ -146,14 +146,14 @@ mDNS needed for a first join; the scan is the beacon.
 1. `mesh_scan(subnets, ports)` — sweep LAN /24s and named tailnet /24s (cap 4096 hosts;
    a /10 is 65k, so name the subnets). Hits: `{host, port, hermes, auth}`. Merges in
    `hermes peer list`.
-2. `mesh_connect(name, url, key?)` — keyed pre-check (`GET /v1/models` + Bearer),
-   `hermes peer add` (bot_peers + `HERMES_PEER_<NAME>_KEY`), keyed verify. Key sources, in
-   order: argument → existing peer env → `mesh_node.bootstrap_key`.
+2. `mesh_connect(name, url)` — unkeyed fingerprint pre-check, then `hermes peer add` with
+   the URL only (bot_peers). The operator stores `HERMES_PEER_<NAME>_KEY` with
+   `hermes peer add --key` in a terminal; the result's `key_set` reports it.
 3. `mesh_chat(action=join)` — the join handshake: `hermes peer dm` each peer the join
-   template; peers answer with name + key; connect them back. Every node knows every node.
+   template; peers answer with name + URL; connect them back. Every node knows every node.
 
-**Trust models:** manual key paste · shared bootstrap key · key-carrying handshake DM ·
-Desktop room grants. Pick one per mesh, document it.
+**Trust models:** the operator stores each peer's own key in a terminal · Desktop room
+grants. Each gateway keeps its own key; keys travel between operators, outside chat.
 
 **Group chat = gateway-hosted rooms.** `gateway/hosted_rooms.py` owns room identity + the
 append-only event log (delivery/relay belong elsewhere); `hosted_room_router.py` adds
