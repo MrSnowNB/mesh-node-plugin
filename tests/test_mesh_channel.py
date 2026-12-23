@@ -16,9 +16,9 @@ import mesh_channel as mc  # noqa: E402
 class FakeSSH:
     """Stands in for ssh: a dial makes the control socket, an exit removes it."""
 
-    def __init__(self, dead=(), held=False, claim_fails=False):
+    def __init__(self, dead=(), held=False, claim_fails=False, denied=()):
         self.dead, self.dials, self.sent, self.held = set(dead), [], [], held
-        self.claim_fails, self.logs = claim_fails, set()
+        self.claim_fails, self.logs, self.denied = claim_fails, set(), set(denied)
 
     def __call__(self, state, name, argv):
         self.logs.add(name)
@@ -36,7 +36,9 @@ class FakeSSH:
         host = argv[-1].split("@")[1]
         self.dials.append(argv)
         if host in self.dead:
-            return 255, "Connection timed out"
+            return 255, f"ssh: connect to host {host} port 22: Connection timed out"
+        if host in self.denied:
+            return 255, f"me@{host}: Permission denied (publickey)."
         if self.held:
             return 255, "Error: remote port forwarding failed for listen port 18661"
         Path(sock).touch()
@@ -191,6 +193,67 @@ class ChannelTest(unittest.TestCase):
     def test_missing_config_is_explained(self):
         (self.dir / "channels.json").unlink()
         self.assertIn("no links yet", mc.mesh_command(""))
+
+    # What a failure means, and what the far machine needs
+
+    def test_unreachable_channel_says_nothing_answers(self):
+        self.ssh(dead={"100.64.0.10"})
+        mc.mesh_command("up")
+        out = mc.mesh_command("channel tailnet")
+        self.assertIn("nothing answers at 100.64.0.10:22", out)
+        self.assertIn("tailnet access rule", out)
+        self.assertIn("back on lan", out)
+
+    def test_refused_key_points_at_mesh_key(self):
+        self.ssh(denied={"192.0.2.10"})
+        out = mc.mesh_command("up")
+        self.assertIn("does not accept this link's key: run /mesh key gpu", out)
+        self.assertIn("Permission denied (publickey)", out)
+
+    def test_other_causes_are_named(self):
+        spec = {"address": "192.0.2.10"}
+        self.assertIn("no SSH server at 192.0.2.10:22", lo.explain("Connection refused", "gpu", spec))
+        self.assertIn("host key for gpu", lo.explain("Host key verification failed.", "gpu", spec))
+        self.assertEqual(lo.explain("something new", "gpu", spec), "something new")
+
+    def test_failed_claim_names_the_hold_script(self):
+        self.ssh(claim_fails=True)
+        self.assertIn("mesh-hold.sh must be there", mc.mesh_command("up"))
+
+    PUB = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOrjOljtgkLu0xHEZTHpD7rH5HtiirHdiEze4xtkPp6b test"
+
+    def test_far_line_allows_only_this_links_ports(self):
+        link = mc.load()["links"]["gpu"]  # remote 18661:8642, nothing local
+        line = lo.far_line(link, self.PUB)
+        self.assertTrue(line.startswith('restrict,port-forwarding,permitlisten="127.0.0.1:18661",'
+                                        'permitopen="127.0.0.1:9",command="$HOME/.hermes/mesh/mesh-hold.sh k'))
+        self.assertTrue(line.endswith(self.PUB))
+        local = lo.far_line({"local": ["18674:8642"]}, self.PUB)
+        self.assertIn('permitlisten="127.0.0.1:9",permitopen="127.0.0.1:8642"', local)
+
+    def test_hold_name_comes_from_the_key(self):
+        other = self.PUB.replace("Pp6b", "Pp6c")
+        self.assertEqual(lo.hold_name(self.PUB), lo.hold_name(self.PUB + " different comment"))
+        self.assertNotEqual(lo.hold_name(self.PUB), lo.hold_name(other))
+        self.assertRegex(lo.hold_name(self.PUB), r"^k[0-9a-f]{12}$")
+
+    def test_key_makes_the_key_once_and_shows_the_pin(self):
+        ident = self.dir / "id_test"
+        self.write(identity=str(ident))
+        first = mc.mesh_command("key")
+        self.assertIn("(made now)", first)
+        self.assertTrue(ident.exists() and (self.dir / "id_test.pub").exists())
+        self.assertEqual(ident.stat().st_mode & 0o777, 0o600)
+        self.assertIn("Host key for gpu: not pinned", first)
+        self.assertIn((self.dir / "id_test.pub").read_text().split()[1], first)
+        host_pub = (self.dir / "id_test.pub").read_text().split()[:2]
+        (self.dir / "known_hosts").write_text(f"gpu {' '.join(host_pub)}\n")
+        second = mc.mesh_command("key gpu")
+        self.assertNotIn("made now", second)
+        self.assertRegex(second, r"Host key for gpu: ED25519 SHA256:\S+ \(pinned\)")
+
+    def test_key_for_an_unknown_link_is_refused(self):
+        self.assertIn("unknown link", mc.mesh_command("key nope"))
 
 
 if __name__ == "__main__":

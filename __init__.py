@@ -12,7 +12,7 @@ def register(ctx: Any) -> None:
     if hasattr(ctx, "register_command"):
         ctx.register_command("mesh", mesh_sync.slash_command,
                              description="Seat this machine's room, or move the group chat to another channel",
-                             args_hint="[sync | channel <name> | up | down] [link]")
+                             args_hint="[sync | channel <name> | up | down | key] [link]")
 
 
 __all__ = ["register"]

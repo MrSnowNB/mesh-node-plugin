@@ -1,6 +1,6 @@
 manifest_version: 2
 name: mesh-node
-version: 0.3.0
+version: 0.3.1
 description: "A group chat manager for Hermes. Each machine hosts one room and seats bots from other machines in it. /mesh sync seats and renews them; /mesh channel moves the chat to another path without touching the seats, because each bot's room address stays on 127.0.0.1 and only the link behind it changes. OpenSSH is the shipped link type; a dropped link reconnects or fails over without the model. Tested against Hermes v1.0.8 (2026.9.24)."
 author: Mark Snow Jr (GarageAGI)
 license: MIT

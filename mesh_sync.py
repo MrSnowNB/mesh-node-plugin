@@ -21,6 +21,8 @@ import asyncio
 import json
 import os
 import re
+import shutil
+import subprocess
 import time
 import urllib.error
 import urllib.parse
@@ -38,6 +40,7 @@ DISPATCH_TTL_S = 24 * 60 * 60    # the gateway's limits for one invite
 RENEWABLE_S = 30 * 24 * 60 * 60
 RENEW_BEFORE_S = 12 * 60 * 60    # an idle seat's grant lapses after a day; renew it in time
 LOOPBACK = {"127.0.0.1", "localhost", "::1"}
+SERVICE = "mesh-link"
 
 USAGE = "/mesh sync                     seat this room's bots, renew their invites\n" + mesh_channel.USAGE
 
@@ -192,6 +195,33 @@ def sync() -> list[str]:
         return [f"room {room_id}: {seats}/{MAX_SEATS} seats", *lines]
 
 
+def _ask(argv: list[str]) -> str:
+    try:
+        return subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                              timeout=5).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def service_notes() -> list[str]:
+    """What would keep the watch service from repairing links: not running, not started at boot,
+    or stopped at logout. Silent where there is no systemd to ask."""
+    if not shutil.which("systemctl"):
+        return []
+    active = _ask(["systemctl", "--user", "is-active", SERVICE])
+    enabled = _ask(["systemctl", "--user", "is-enabled", SERVICE])
+    notes = []
+    if active in ("inactive", "failed"):
+        notes.append(f"{SERVICE} is not running, so a dropped link is not repaired and invites are not "
+                     f"renewed: systemctl --user enable --now {SERVICE}")
+    elif active == "active" and enabled not in ("enabled", ""):
+        notes.append(f"{SERVICE} is running but not enabled, so a reboot stops it: "
+                     f"systemctl --user enable {SERVICE}")
+    if _ask(["loginctl", "show-user", os.environ.get("USER", ""), "-p", "Linger", "--value"]) == "no":
+        notes.append("linger is off, so the service stops at logout: loginctl enable-linger $USER (needs sudo)")
+    return notes
+
+
 def mesh_command(raw_args: str = "") -> str:
     args = (raw_args or "").split()
     if args == ["sync"]:
@@ -200,7 +230,9 @@ def mesh_command(raw_args: str = "") -> str:
         except Exception as exc:
             return f"mesh: {str(exc)[:300]}"
     out = mesh_channel.mesh_command(raw_args)
-    return USAGE if out == mesh_channel.USAGE else out
+    if out == mesh_channel.USAGE:
+        return USAGE
+    return "\n".join([out, *service_notes()]) if not args else out
 
 
 def watch(tick: float = 5, seats_every: float = 600) -> None:

@@ -130,6 +130,37 @@ class SyncTest(unittest.TestCase):
 
     def test_channel_commands_still_work(self):
         self.assertIn("/mesh sync", ms.mesh_command("help"))
+        self.assertIn("/mesh key", ms.mesh_command("help"))
+
+    def notes(self, active, enabled, linger="yes", systemd=True):
+        answers = {"is-active": active, "is-enabled": enabled, "show-user": linger}
+        ask = lambda argv: next(v for k, v in answers.items() if k in argv)  # noqa: E731
+        with mock.patch.object(ms.shutil, "which", return_value="/bin/systemctl" if systemd else None), \
+                mock.patch.object(ms, "_ask", side_effect=ask):
+            return ms.service_notes()
+
+    def test_service_running_and_enabled_says_nothing(self):
+        self.assertEqual(self.notes("active", "enabled"), [])
+
+    def test_service_running_but_not_enabled_is_named(self):
+        notes = self.notes("active", "disabled")
+        self.assertEqual(len(notes), 1)
+        self.assertIn("a reboot stops it: systemctl --user enable mesh-link", notes[0])
+
+    def test_service_not_running_is_named(self):
+        self.assertIn("enable --now mesh-link", self.notes("inactive", "")[0])
+
+    def test_linger_off_is_named(self):
+        self.assertIn("enable-linger", self.notes("active", "enabled", linger="no")[0])
+
+    def test_no_systemd_says_nothing(self):
+        self.assertEqual(self.notes("inactive", "disabled", "no", systemd=False), [])
+
+    def test_status_carries_the_notes_and_other_commands_do_not(self):
+        with mock.patch.object(ms, "service_notes", return_value=["NOTE"]), \
+                mock.patch.object(ms.mesh_channel, "status", return_value="TABLE"):
+            self.assertEqual(ms.mesh_command(""), "TABLE\nNOTE")
+            self.assertNotIn("NOTE", ms.mesh_command("help"))
 
 
 if __name__ == "__main__":

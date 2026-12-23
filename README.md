@@ -13,10 +13,11 @@ does two things.
 There are no model tools. The mesh runs without the model.
 
 ```
-/mesh                          show links and channels
+/mesh                          show links and channels, and anything wrong with the service
 /mesh sync                     seat this room's bots, renew their invites
 /mesh channel <name> [link]    move the chat to another channel
 /mesh up | down [link]         the on/off switch for a link
+/mesh key [link]               make the link's key and print what the far machine needs
 ```
 
 ## Sync: one room per machine
@@ -36,18 +37,29 @@ Six seats per room means a full mesh, where every bot sits in every room, tops o
 gateway are left alone. A failed switch goes back to the previous channel.
 
 Links live in `~/.hermes/mesh/channels.json` (format: top of `mesh_channel.py`). Each link names the
-key it may use (`identity`, required). Pin the far machine's host key in `~/.hermes/mesh/known_hosts`
-under the link's name; every channel must present that key. On the far machine, limit the key:
+key it may use (`identity`, required). Then run `/mesh key <link>`. It makes that key if it is
+missing and prints the far machine's setup:
+
+1. Copy `scripts/mesh-hold.sh` to `~/.hermes/mesh/mesh-hold.sh` there, mode 700.
+2. Add the printed line to that user's `~/.ssh/authorized_keys`. It allows only this link's ports and
+   no shell:
 
 ```
-restrict,port-forwarding,permitlisten="127.0.0.1:18661",permitopen="127.0.0.1:9",command="$HOME/.hermes/mesh/mesh-hold.sh <link>" ssh-ed25519 ...
+restrict,port-forwarding,permitlisten="127.0.0.1:18661",permitopen="127.0.0.1:9",command="$HOME/.hermes/mesh/mesh-hold.sh k1a2b3c4d5e6f" ssh-ed25519 ...
 ```
 
-If the far machine also hosts bots for this one's room, set `permitopen` to its gateway port instead.
+Port 9 stands for none. The name after `mesh-hold.sh` comes from the key, so two machines that share a
+hostname never share a hold file. `mesh-hold.sh` never runs what the client sends: it only marks this
+key's live link and ends a dead one that still holds the port. A link that cannot make that mark is
+not counted as up.
 
-Copy `scripts/mesh-hold.sh` there first (mode 700). It never runs what the client sends: it only marks
-this key's live link and ends a dead one that still holds the port. A link that cannot make that
-mark is not counted as up.
+`/mesh key` also says whether the far machine's host key is pinned in `~/.hermes/mesh/known_hosts`
+under the link's name. Every channel must present that key. Read the fingerprint on the far machine
+before you pin it.
+
+A failed dial names its cause: the key is not accepted yet, nothing answers on that address (the
+network, a firewall, or a tailnet access rule; a tagged tailnet node can ping a machine and still be
+denied TCP to it), no SSH server, or a host key that is missing or changed.
 
 ## Link types: the technology is replaceable too
 
@@ -70,7 +82,8 @@ listed. It stays there until you run `/mesh channel`. `/mesh down` keeps a link 
 A link that dies silently takes about 15 seconds to notice, plus the time to try the dead channel.
 
 The service is a user unit, so run `loginctl enable-linger $USER` once (needs sudo) or it stops at
-logout and does not start after a reboot.
+logout and does not start after a reboot. `/mesh` says so when the service is not running, is running
+but not enabled, or linger is off.
 
 ## Install
 

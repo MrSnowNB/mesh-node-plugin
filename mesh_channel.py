@@ -42,7 +42,8 @@ FORWARD_RE = re.compile(r"^(\d{1,5}):(\d{1,5})$")
 USAGE = ("/mesh                          show links and channels\n"
          "/mesh channel <name> [link]    move the chat to another channel\n"
          "/mesh up [link]                reconnect on the current channel\n"
-         "/mesh down [link]              disconnect (seats stay in the room)")
+         "/mesh down [link]              disconnect (seats stay in the room)\n"
+         "/mesh key [link]               what the far machine needs for this link")
 
 
 class ChannelError(RuntimeError):
@@ -230,6 +231,20 @@ def repair() -> list[str]:
     return lines
 
 
+def key(only: str = "") -> list[str]:
+    """For each link: its key, made if missing, and what to set up on the far machine."""
+    lines = []
+    with _lock():
+        for name, link in _pick(load(), only).items():
+            for kind in sorted({_spec(link, channel)["type"] for channel in link["channels"]}):
+                make = getattr(_kind(kind), "key", None)
+                try:
+                    lines += make(mesh_dir(), name, link) if make else [f"{name}: {kind} has no key to set up"]
+                except ValueError as exc:
+                    lines.append(f"{name}: {exc}")
+    return lines
+
+
 def _label(link: dict, channel: str) -> str:
     spec = _spec(link, channel)
     answers = getattr(_kind(spec["type"]), "answers", None)
@@ -259,6 +274,8 @@ def mesh_command(raw_args: str = "") -> str:
             return "\n".join(switch(args[1], args[2] if len(args) == 3 else ""))
         if args[0] in ("up", "down") and len(args) <= 2:
             return "\n".join((up if args[0] == "up" else down)(args[1] if len(args) == 2 else ""))
+        if args[0] == "key" and len(args) <= 2:
+            return "\n".join(key(args[1] if len(args) == 2 else ""))
         return USAGE
     except (ChannelError, OSError) as exc:
         return f"mesh: {exc}"
