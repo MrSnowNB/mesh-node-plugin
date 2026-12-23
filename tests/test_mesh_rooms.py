@@ -238,9 +238,186 @@ class RoomHandlerTests(unittest.TestCase):
 class SchemaTests(unittest.TestCase):
     def test_schema_declares_new_params(self):
         props = mesh_rooms.ROOM_SCHEMA["parameters"]["properties"]
-        for key in ("action", "room_id", "include_disbanded", "since_seq", "offset", "scope"):
+        for key in ("action", "room_id", "include_disbanded", "since_seq", "offset",
+                    "include_system", "scope"):
             self.assertIn(key, props)
         self.assertEqual(mesh_rooms.ROOM_SCHEMA["parameters"]["required"], ["action"])
+
+    def test_schema_action_enum_has_read(self):
+        enum = mesh_rooms.ROOM_SCHEMA["parameters"]["properties"]["action"]["enum"]
+        self.assertIn("read", enum)
+        self.assertEqual(enum, ["create", "send", "list", "log", "read", "state", "disband"])
+
+
+# ── discussion view ───────────────────────────────────────────────────────────
+
+def _msg(seq, author_id, text, *, kind="message.member", profile=None,
+         display_name=None, thread_id="main", member_id=None):
+    """One live-shaped log event (shapes verified 2026-12-23 against mesh-test)."""
+    actor = {"id": author_id, "kind": "user" if kind == "message.user" else "member"}
+    if profile:
+        actor["profile"] = profile
+    if display_name:
+        actor["display_name"] = display_name
+    payload = {"text": text, "thread_id": thread_id}
+    if member_id:
+        payload["member_id"] = member_id
+    return {"room_id": "mesh-test", "seq": seq, "kind": kind, "actor": actor,
+            "payload": payload, "created_at": 1797995000.0 + seq, "idempotent": False}
+
+
+def _noise(seq, kind):
+    return {"room_id": "mesh-test", "seq": seq, "kind": kind,
+            "actor": {"id": "install:x", "kind": "gateway"},
+            "payload": {"member_id": "radio"}, "created_at": 1797995000.0 + seq}
+
+
+LIVE_FIXTURE = [
+    _msg(1, "desktop", "contract test main", kind="message.user"),
+    _msg(2, "radio", "@lizard, your line.", profile="default", display_name="Radio Star",
+         member_id="radio"),
+    _noise(3, "turn.settled"),
+    _noise(4, "turn.tools"),
+    _msg(5, "lizard", "Full cycle green.", profile="drake", display_name="Lizard",
+         member_id="lizard"),
+    _noise(6, "turn.cancelled"),
+    _noise(7, "room.activity"),
+]
+
+
+class DiscussionTests(unittest.TestCase):
+    def test_filters_noise_keeps_messages_in_seq_order(self):
+        out = mesh_rooms.discussion(LIVE_FIXTURE)
+        self.assertEqual([l["seq"] for l in out["lines"]], [1, 2, 5])
+        self.assertEqual([l["text"] for l in out["lines"]],
+                         ["contract test main", "@lizard, your line.", "Full cycle green."])
+
+    def test_counts(self):
+        out = mesh_rooms.discussion(LIVE_FIXTURE)
+        self.assertEqual(out["events_seen"], 7)
+        self.assertEqual(len(out["lines"]), 3)
+        self.assertEqual(out["noise_dropped"], 4)
+        self.assertEqual(out["system"], [])  # not asked for
+
+    def test_author_resolution(self):
+        out = mesh_rooms.discussion(LIVE_FIXTURE)
+        self.assertEqual(out["lines"][0]["author"], "desktop")   # user message: actor id
+        self.assertNotIn("profile", out["lines"][0])              # user actor carries none
+        self.assertEqual(out["lines"][1]["author"], "radio")
+        self.assertEqual(out["lines"][1]["profile"], "default")
+        self.assertEqual(out["lines"][1]["display_name"], "Radio Star")
+
+    def test_author_falls_back_to_payload_member_id(self):
+        ev = _msg(1, "", "orphan", member_id="ink")
+        ev["actor"] = {}
+        out = mesh_rooms.discussion([ev])
+        self.assertEqual(out["lines"][0]["author"], "ink")
+
+    def test_author_unknown_is_question_mark(self):
+        ev = _msg(1, "", "nameless")
+        ev["actor"] = {}
+        ev["payload"].pop("member_id", None)
+        out = mesh_rooms.discussion([ev])
+        self.assertEqual(out["lines"][0]["author"], "?")
+
+    def test_include_system_keeps_stub_stubs(self):
+        out = mesh_rooms.discussion(LIVE_FIXTURE, include_system=True)
+        self.assertEqual(out["noise_dropped"], 4)
+        self.assertEqual([s["kind"] for s in out["system"]],
+                         ["turn.settled", "turn.tools", "turn.cancelled", "room.activity"])
+        self.assertEqual([s["seq"] for s in out["system"]], [3, 4, 6, 7])
+
+    def test_empty_and_none(self):
+        for events in ([], None):
+            out = mesh_rooms.discussion(events)
+            self.assertEqual(out, {"lines": [], "events_seen": 0,
+                                   "noise_dropped": 0, "system": []})
+
+    def test_text_defaults_empty_not_none(self):
+        out = mesh_rooms.discussion([_msg(1, "desktop", "")])
+        self.assertEqual(out["lines"][0]["text"], "")
+
+    def test_thread_id_carried(self):
+        out = mesh_rooms.discussion([_msg(1, "desktop", "hi", thread_id="side")])
+        self.assertEqual(out["lines"][0]["thread_id"], "side")
+
+
+class ReadTests(unittest.TestCase):
+    def _capture(self, payload):
+        return CaptureRoomsCall(payload=payload)
+
+    def test_read_reduces_and_merges_cursors(self):
+        cap = self._capture({"authority": {"gateway_id": "install:x", "epoch": 1},
+                             "cursor": 7, "events": LIVE_FIXTURE, "has_more": False,
+                             "latest_seq": 7})
+        with mock.patch.object(mesh_rooms, "rooms_call", cap):
+            out = mesh_rooms.read("mesh-test", host=True)
+        method, params, host = cap.last
+        self.assertEqual(method, "groups.log")
+        self.assertEqual(params, {"room_id": "mesh-test", "limit": 50, "since_seq": 0,
+                                  "include_disbanded": False})
+        self.assertTrue(host)
+        self.assertEqual(out["room_id"], "mesh-test")
+        self.assertEqual(out["cursor"], 7)
+        self.assertEqual(out["latest_seq"], 7)
+        self.assertFalse(out["has_more"])
+        self.assertEqual([l["seq"] for l in out["lines"]], [1, 2, 5])
+        self.assertEqual(out["events_seen"], 7)
+        self.assertEqual(out["noise_dropped"], 4)
+
+    def test_read_default_limit_is_50(self):
+        cap = self._capture({"events": []})
+        with mock.patch.object(mesh_rooms, "rooms_call", cap):
+            mesh_rooms.read("mesh-test")
+        _, params, _ = cap.last
+        self.assertEqual(params["limit"], 50)
+
+    def test_read_tombstone_passthrough(self):
+        cap = self._capture({"events": [_msg(1, "desktop", "last words")]})
+        with mock.patch.object(mesh_rooms, "rooms_call", cap):
+            out = mesh_rooms.read("mesh-test", limit=10, since_seq=2,
+                                  include_disbanded=True, include_system=True, host=True)
+        _, params, host = cap.last
+        self.assertEqual(params, {"room_id": "mesh-test", "limit": 10, "since_seq": 2,
+                                  "include_disbanded": True})
+        self.assertTrue(host)
+        self.assertEqual(len(out["lines"]), 1)
+
+    def test_read_missing_events_key(self):
+        cap = self._capture({"cursor": 0})
+        with mock.patch.object(mesh_rooms, "rooms_call", cap):
+            out = mesh_rooms.read("mesh-test")
+        self.assertEqual(out["lines"], [])
+        self.assertEqual(out["events_seen"], 0)
+
+
+class ReadHandlerTests(unittest.TestCase):
+    def test_read_action_routes_with_defaults(self):
+        cap = CaptureRoomsCall(payload={"events": LIVE_FIXTURE, "cursor": 7,
+                                        "has_more": False, "latest_seq": 7})
+        with mock.patch.object(mesh_rooms, "rooms_call", cap):
+            out = json.loads(mesh_rooms.room_handler({"action": "read", "room_id": "mesh-test"}))
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["action"], "read")
+        _, params, _ = cap.last
+        self.assertEqual(params["limit"], 50)
+        self.assertEqual([l["seq"] for l in out["result"]["lines"]], [1, 2, 5])
+
+    def test_read_passes_include_system_and_scope(self):
+        cap = CaptureRoomsCall(payload={"events": LIVE_FIXTURE})
+        with mock.patch.object(mesh_rooms, "rooms_call", cap):
+            mesh_rooms.room_handler({"action": "read", "room_id": "mesh-test",
+                                     "include_system": True, "scope": "host"})
+        _, params, host = cap.last
+        self.assertTrue(host)
+        self.assertEqual(len(cap.calls[0][1]), 4)  # whitelist keys only, no include_system
+        out_system = None
+        # include_system is client-side: verify via a second read through the handler
+        with mock.patch.object(mesh_rooms, "rooms_call", cap):
+            out = json.loads(mesh_rooms.room_handler({"action": "read", "room_id": "mesh-test",
+                                                      "include_system": True}))
+        out_system = out["result"]["system"]
+        self.assertEqual(len(out_system), 4)
 
 
 if __name__ == "__main__":

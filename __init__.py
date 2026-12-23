@@ -32,7 +32,7 @@ def register(ctx: Any) -> None:
                           description="Send the mesh join handshake to peers")
         ctx.register_tool(name="mesh_room", toolset="mesh", schema=mesh_rooms.ROOM_SCHEMA,
                           handler=mesh_rooms.room_handler,
-                          description="Hosted group chat: create, send, list, log, state, disband")
+                          description="Hosted group chat: create, send, list, log, read, state, disband")
     if hasattr(ctx, "register_skill") and hasattr(ctx, "plugin_id"):
         try:
             ctx.register_skill("setup", _SETUP_SKILL, _SETUP_SKILL_DESCRIPTION)

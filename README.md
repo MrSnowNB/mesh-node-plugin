@@ -16,7 +16,7 @@ needed for a first join; the scan is the beacon.
 | `mesh_scan` | Sweep subnets/tailnet for Hermes gateways (fingerprint via the 401); merge in `hermes peer list` |
 | `mesh_connect` | Fingerprint pre-check → `hermes peer add` with the URL only → reports whether the operator has stored the peer's key |
 | `mesh_chat` | Join handshake: `hermes peer dm` each peer the join template |
-| `mesh_room` | Hosted group chat over the gateway's `groups.*` WS RPC: create / send / list / log / state / disband |
+| `mesh_room` | Hosted group chat over the gateway's `groups.*` WS RPC: create / send / list / log / read / state / disband |
 
 ## The workflow
 

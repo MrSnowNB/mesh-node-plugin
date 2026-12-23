@@ -24,6 +24,13 @@ Contract facts learned live (2026-12-22, this install):
   ``{limit, offset, include_disbanded}``, state ``{room_id, include_disbanded}``, log
   ``{room_id, since_seq, limit, include_disbanded}`` — an off-whitelist key is
   ``invalid_params`` too.
+- ``groups.log`` result shape (verified live 2026-12-23): ``{authority, cursor, events,
+  has_more, latest_seq}``. Event kinds seen on a live room: ``message.user`` (actor
+  ``desktop``), ``message.member`` (actor carries member_id/profile/display_name), and
+  driver bookkeeping ``turn.settled`` / ``turn.tools`` / ``turn.cancelled`` /
+  ``room.activity`` / ``room.stop_requested`` / ``room.disbanded`` — on a 34-event room
+  only 12 were messages. The ``read`` action reduces a log to the discussion lines and
+  reports the noise it dropped.
 - Tickets are single-use and expire in 30 s: mint one per connection.
 - Profile-created rooms live in the creator's partition. Host-scoped list, state, log, and
   disband cannot see them. Disband from the creating scope.
@@ -173,26 +180,88 @@ def disband(room_id: str, *, host: bool = False) -> dict:
     return _unwrap(rooms_call("groups.disband", {"room_id": room_id}, host=host))
 
 
+# ── discussion view ───────────────────────────────────────────────────────────
+
+MESSAGE_KINDS = ("message.user", "message.member")
+
+
+def discussion(events: list, *, include_system: bool = False) -> dict:
+    """Reduce ``groups.log`` events to the discussion, dropping driver bookkeeping.
+
+    A room log interleaves ``message.user``/``message.member`` text with driver
+    events (``turn.settled``, ``turn.tools``, ``turn.cancelled``, ``room.activity``,
+    ``room.stop_requested``, ``room.disbanded``). On a live 34-event room only 12
+    were messages. Each line keeps seq, author (member id, or the actor id for
+    user messages), profile/display_name when the actor carries them, thread and
+    text. ``include_system`` keeps the dropped kinds as ``{kind, seq}`` stubs so a
+    caller can see what was filtered without re-reading the raw log.
+    """
+    lines: list[dict] = []
+    dropped: list[dict] = []
+    for ev in events or []:
+        kind = ev.get("kind") or ""
+        payload = ev.get("payload") or {}
+        if kind in MESSAGE_KINDS:
+            actor = ev.get("actor") or {}
+            line = {
+                "seq": ev.get("seq"),
+                "author": actor.get("id") or payload.get("member_id") or "?",
+                "thread_id": payload.get("thread_id"),
+                "text": payload.get("text") or "",
+                "created_at": ev.get("created_at"),
+            }
+            if actor.get("profile"):
+                line["profile"] = actor["profile"]
+            if actor.get("display_name"):
+                line["display_name"] = actor["display_name"]
+            lines.append(line)
+        elif include_system:
+            dropped.append({"kind": kind, "seq": ev.get("seq")})
+    return {"lines": lines, "events_seen": len(events or []),
+            "noise_dropped": len(events or []) - len(lines), "system": dropped}
+
+
+def read(room_id: str, limit: int = 50, since_seq: int = 0, include_disbanded: bool = False,
+         *, include_system: bool = False, host: bool = False) -> dict:
+    """Discussion view of a room log: message text only, noise counted.
+
+    Same parameters as :func:`log` (the gateway whitelist is unchanged — filtering
+    happens client-side), plus ``include_system``.
+    """
+    result = log(room_id, limit=limit, since_seq=since_seq,
+                 include_disbanded=include_disbanded, host=host)
+    out = discussion(result.get("events") or [], include_system=include_system)
+    out["room_id"] = room_id
+    out["cursor"] = result.get("cursor")
+    out["has_more"] = result.get("has_more")
+    out["latest_seq"] = result.get("latest_seq")
+    return out
+
+
 # ── tool schema + handler ────────────────────────────────────────────────────
 
 ROOM_SCHEMA = {
     "name": "mesh_room",
     "description": "Hosted group chat over the gateway's groups.* RPC: create a room, send a "
-                   "message, list/log/state/disband. Default scope preserves HERMES_HOME "
+                   "message, list/log/read/state/disband. read is the discussion view of a "
+                   "log — message text only, driver events (turn.settled, turn.tools, ...) "
+                   "dropped and counted. Default scope preserves HERMES_HOME "
                    "(profile-bound: seats self plus that profile's hosted_rooms.profiles). "
                    "scope=host forces the install root. Disband a profile-created room from "
                    "the scope that created it; the host cannot see it.",
     "parameters": {
         "type": "object",
         "properties": {
-            "action": {"type": "string", "enum": ["create", "send", "list", "log", "state", "disband"]},
+            "action": {"type": "string",
+                       "enum": ["create", "send", "list", "log", "read", "state", "disband"]},
             "room_id": {"type": "string", "description": "room id, ^[A-Za-z0-9][A-Za-z0-9._:-]*$"},
             "name": {"type": "string", "description": "room name (create)"},
             "members": {"type": "array", "items": {"type": "string"},
                         "description": "member profiles (create); e.g. ['default', 'drake', 'ink']"},
             "text": {"type": "string", "description": "message text (send)"},
             "thread_id": {"type": "string", "description": "thread (send, default 'main')"},
-            "limit": {"type": "integer", "description": "log/list limit (default 20)"},
+            "limit": {"type": "integer",
+                      "description": "log/list limit (default 20); read defaults to 50"},
             "since_seq": {"type": "integer",
                           "description": "log delta: events after this seq (log, default 0)"},
             "offset": {"type": "integer", "description": "list pagination offset (list, default 0)"},
@@ -200,6 +269,9 @@ ROOM_SCHEMA = {
                                   "description": "include disbanded rooms (list), or read a "
                                                  "tombstoned room's log/state — required there "
                                                  "(default false)"},
+            "include_system": {"type": "boolean",
+                               "description": "read: keep dropped driver events as {kind, seq} "
+                                              "stubs (default false)"},
             "scope": {"type": "string", "enum": ["caller", "host"],
                       "description": "caller preserves HERMES_HOME (default); host forces the install root"},
         },
@@ -229,6 +301,10 @@ def room_handler(args, **kwargs):
         elif action == "log":
             out = log(room_id, int(args.get("limit") or 20), int(args.get("since_seq") or 0),
                       bool(args.get("include_disbanded")), host=host)
+        elif action == "read":
+            out = read(room_id, int(args.get("limit") or 50), int(args.get("since_seq") or 0),
+                       bool(args.get("include_disbanded")),
+                       include_system=bool(args.get("include_system")), host=host)
         elif action == "state":
             out = state(room_id, include_disbanded=bool(args.get("include_disbanded")), host=host)
         elif action == "disband":
