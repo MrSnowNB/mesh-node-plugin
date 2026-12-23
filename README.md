@@ -1,0 +1,76 @@
+# mesh-node
+
+**The Mesh-Node update: nodes that find each other.** A Hermes plugin workflow where an
+agent scans the local network, discovers other Hermes gateways, connects them as peers, and
+seats them into a hosted group chat for coordination.
+
+A **node** computes and communicates. The stock `api_server` platform is already the mesh
+transport — every gateway answers `/v1/capabilities`, and a keyed gateway's own 401
+`gateway_auth_error` fingerprint proves it is Hermes *without any credential*. No mDNS
+needed for a first join; the scan is the beacon.
+
+## Tools
+
+| Tool | What it does |
+|---|---|
+| `mesh_scan` | Sweep subnets/tailnet for Hermes gateways (fingerprint via the 401); merge in `hermes peer list` |
+| `mesh_connect` | Keyed pre-check → `hermes peer add` → keyed verify. Key from arg, saved peer env, or `mesh_node.bootstrap_key` |
+| `mesh_chat` | Join handshake: `hermes peer dm` each peer the join template |
+| `mesh_room` | Hosted group chat over the gateway's `groups.*` WS RPC: create / send / list / log / state / disband |
+
+## The workflow
+
+1. **Scan** — `mesh_scan` with the planes in play (local /24s; named tailnet /24s — a /10
+   is 65k hosts, the cap refuses >4096).
+2. **Connect** — `mesh_connect` each hit. Trust models: manual key, shared bootstrap key,
+   key-carrying handshake DM, or Desktop room grants.
+3. **Join the chat** — `mesh_chat` DMs the join template; peers answer with name + key;
+   connect them back. `mesh_room action=create` seats the roster into a real group chat —
+   the room driver runs member turns, so agents coordinate in the room.
+
+## The room contract (verified live)
+
+The gateway serves JSON-RPC on `/api/ws` (`hermes-gateway-v1`); `hermes gateway attach`
+mints a single-use 30 s ticket (root `HERMES_HOME` for the host-scoped caller):
+
+- `groups.create {room_id, name, members}` — room_id **required**
+  (`^[A-Za-z0-9][A-Za-z0-9._:-]*$`), 2–6 members `{member_id, profile, handle}`.
+- Seating: a profile-bound caller seats its own profile + `hosted_rooms.profiles` entries;
+  a host-scoped caller seats any served sibling.
+- `groups.send {room_id, event_id, payload: {thread_id, text}}` — event_id **required**;
+  `thread_id: "main"`; the driver then runs member turns.
+- Cross-gateway members (`target.kind: peer`) need the scoped-grant flow
+  (`groups.peer.invite`/`register`) + a room_link capability; until enabled, other machines
+  coordinate over `hermes peer dm`.
+
+## Install
+
+```bash
+hermes plugins install Mesh-Node/mesh-node-plugin
+# or drop the directory into ~/.hermes/plugins/ (or the profile's plugins/) and:
+hermes plugins enable mesh-node
+```
+
+Config (`mesh_node.*`): `subnets`, `ports` (default 8642), `timeout`, `bootstrap_key`.
+
+Sibling seating (root config, once per house):
+
+```bash
+hermes config set hosted_rooms.profiles.<name> ~/.hermes/profiles/<name>
+```
+
+## Layout
+
+```
+plugin.yaml        manifest v2 + config schema
+__init__.py        register(ctx): 4 tools + setup skill
+mesh.py            scan / connect / peers (stdlib only)
+mesh_rooms.py      groups.* over the gateway WS RPC (websockets)
+skills/setup/      the join/leave workflow + trust models + pitfalls
+docs/              gateway_connections.py deep dive
+```
+
+Stdlib only for discovery; `websockets` is the single declared dependency (present in every
+Hermes venv).
+
+MIT — Mark Snow Jr (GarageAGI)
