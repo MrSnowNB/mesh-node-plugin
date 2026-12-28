@@ -1,0 +1,12 @@
+[Unit]
+Description=Find trusted Hermes machines on this network and keep them in the machine list
+After=network-online.target
+
+[Service]
+ExecStart=%h/.hermes/hermes-agent/venv/bin/python %h/.hermes/plugins/mesh-node/mesh_discover.py watch
+UnsetEnvironment=PYTHONPATH
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

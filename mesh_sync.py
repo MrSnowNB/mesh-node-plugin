@@ -30,9 +30,10 @@ import urllib.request
 import uuid
 
 try:
-    from . import mesh_channel, mesh_rooms
+    from . import mesh_channel, mesh_discover, mesh_rooms
 except ImportError:  # run as a script
     import mesh_channel
+    import mesh_discover
     import mesh_rooms
 
 MAX_SEATS = 6                    # gateway/hosted_room_discussion.py MAX_DISCUSSION_MEMBERS
@@ -42,7 +43,7 @@ RENEW_BEFORE_S = 12 * 60 * 60    # an idle seat's grant lapses after a day; rene
 LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 SERVICE = "mesh-link"
 
-USAGE = "/mesh sync                     seat this room's bots, renew their invites\n" + mesh_channel.USAGE
+USAGE = "/mesh nearby                   show trusted machines and others on this network\n/mesh sync                     seat this room's bots, renew their invites\n" + mesh_channel.USAGE
 
 
 class SyncError(RuntimeError):
@@ -228,6 +229,11 @@ def mesh_command(raw_args: str = "") -> str:
         try:
             return "\n".join(sync())
         except Exception as exc:
+            return f"mesh: {str(exc)[:300]}"
+    if args == ["nearby"]:
+        try:
+            return mesh_discover.nearby()
+        except (OSError, ValueError, KeyError) as exc:
             return f"mesh: {str(exc)[:300]}"
     out = mesh_channel.mesh_command(raw_args)
     if out == mesh_channel.USAGE:

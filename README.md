@@ -14,10 +14,36 @@ There are no model tools. The mesh runs without the model.
 
 ```
 /mesh                          show links and channels, and anything wrong with the service
+/mesh nearby                   show trusted machines and others on this network
 /mesh sync                     seat this room's bots, renew their invites
 /mesh channel <name> [link]    move the chat to another channel
 /mesh up | down [link]         the on/off switch for a link
 /mesh key [link]               make the link's key and print what the far machine needs
+```
+
+## Discovery: machines find each other
+
+`mesh_discover.py watch` finds the trusted machines on the current network and puts them in Hermes's
+machine list, so their agents appear in Desktop. No model is involved.
+
+A machine is its Hermes install ID and host key. An address is only what was observed last, and it is
+stored in one generated file, `~/.ssh/hermes_mesh_config`. The machine list dials `hermes-<id>`, so a
+new address changes nothing there. A reused address that reaches another machine is refused.
+
+It looks for LAN announcements (`avahi` or `dns-sd`), then the direct addresses Tailscale has found,
+then tailnet addresses. Tailscale is optional. A working route is kept.
+
+Trust is yours, once: `~/.hermes/mesh/machines.json` lists each machine (format: top of
+`mesh_discover.py`), and each machine's `~/.ssh/id_hermes_mesh.pub` goes in the others'
+`authorized_keys`. That key opens a shell, because Desktop runs Hermes on the far machine. Tailscale
+SSH is not used, so run OpenSSH on another port where it holds 22.
+
+Unknown machines are shown, never added. An offline machine stays listed. To drop a machine, remove it
+from `machines.json` first; otherwise the next pass lists it again.
+
+```bash
+cp ~/.hermes/plugins/mesh-node/systemd/mesh-discover.service ~/.config/systemd/user/
+systemctl --user enable --now mesh-discover
 ```
 
 ## Sync: one room per machine
@@ -103,6 +129,7 @@ systemctl --user enable --now mesh-link
 ```
 plugin.yaml            manifest
 __init__.py            register(ctx): the /mesh command
+mesh_discover.py       finds trusted machines and lists them
 mesh_sync.py           /mesh sync, the command entry point, and the watch loop
 mesh_channel.py        links, channels, switching and failover
 link_openssh.py        the openssh link type (up, down, check)
